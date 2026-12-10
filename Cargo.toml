@@ -1,0 +1,57 @@
+[package]
+name = "folio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "A fast, minimal e-book reader built with Rust and wgpu"
+license = "MIT"
+repository = "https://github.com/yourname/folio"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bincode = "1.3"
+chardetng = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+directories = "6"
+eframe = { version = "0.38", default-features = false, features = [
+    "wgpu",
+    "default_fonts",
+    "system_fonts",
+    "clipboard",
+    "links",
+    "x11",
+    "wayland",
+] }
+ego-tree = "0.11"
+egui = "0.38"
+encoding_rs = "0.8"
+env_logger = "0.11"
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "webp",
+    "gif",
+] }
+log = "0.4"
+pdf-extract = "0.12"
+quick-xml = "0.42"
+rfd = "0.18"
+rusqlite = { version = "0.44", features = ["bundled"] }
+scraper = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+zstd = "0.14"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
