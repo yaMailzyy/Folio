@@ -32,7 +32,6 @@ pub struct BookRecord {
     pub title: String,
     pub author: String,
     pub format: String,
-    pub cover: Option<Vec<u8>>,
     pub added_at: i64,
     pub last_opened: Option<i64>,
     pub total_chars: usize,
@@ -104,7 +103,6 @@ pub struct HistoryEntry {
     pub book_id: i64,
     pub title: String,
     pub author: String,
-    pub cover: Option<Vec<u8>>,
     pub day: String,
     pub start_page: i64,
     pub end_page: i64,
@@ -271,21 +269,21 @@ impl Store {
 
     pub fn list_books(&self) -> Result<Vec<BookRecord>> {
         let mut statement = self.conn.prepare(
-            "SELECT b.id, b.path, b.title, b.author, b.format, b.cover, b.added_at,
+            "SELECT b.id, b.path, b.title, b.author, b.format, b.added_at,
                     b.last_opened, b.total_chars, b.page_estimate,
                     p.chapter, p.block, p.offset, p.page, p.percent, p.updated_at
              FROM books b
              LEFT JOIN progress p ON p.book_id = b.id",
         )?;
         let rows = statement.query_map([], |row| {
-            let progress = if row.get::<_, Option<i64>>(10)?.is_some() {
+            let progress = if row.get::<_, Option<i64>>(9)?.is_some() {
                 Some(Progress {
-                    chapter: row.get::<_, i64>(10)? as usize,
-                    block: row.get::<_, i64>(11)? as usize,
-                    offset: row.get::<_, i64>(12)? as usize,
-                    page: row.get(13)?,
-                    percent: row.get(14)?,
-                    updated_at: row.get(15)?,
+                    chapter: row.get::<_, i64>(9)? as usize,
+                    block: row.get::<_, i64>(10)? as usize,
+                    offset: row.get::<_, i64>(11)? as usize,
+                    page: row.get(12)?,
+                    percent: row.get(13)?,
+                    updated_at: row.get(14)?,
                 })
             } else {
                 None
@@ -296,11 +294,10 @@ impl Store {
                 title: row.get(2)?,
                 author: row.get(3)?,
                 format: row.get(4)?,
-                cover: row.get(5)?,
-                added_at: row.get(6)?,
-                last_opened: row.get(7)?,
-                total_chars: row.get::<_, i64>(8)? as usize,
-                page_estimate: row.get(9)?,
+                added_at: row.get(5)?,
+                last_opened: row.get(6)?,
+                total_chars: row.get::<_, i64>(7)? as usize,
+                page_estimate: row.get(8)?,
                 progress,
             })
         })?;
@@ -321,6 +318,18 @@ impl Store {
         Ok(self
             .conn
             .query_row("SELECT COUNT(*) FROM books", [], |row| row.get(0))?)
+    }
+
+    /// Load a single cover on demand so listing books never keeps every cover
+    /// blob in memory at once.
+    pub fn book_cover(&self, book_id: i64) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row("SELECT cover FROM books WHERE id = ?1", [book_id], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .flatten())
     }
 
     pub fn save_progress(
@@ -476,30 +485,92 @@ impl Store {
         Ok(())
     }
 
-    pub fn record_color(&self, color: &str) -> Result<()> {
+    /// Record a user highlight colour. Base palette colours live in
+    /// [`crate::theme::default_colors`] and are never written here, so the
+    /// history only contains colours the reader explicitly created.
+    pub fn record_color(&self, color: &str, limit: usize) -> Result<()> {
+        let limit = limit.clamp(5, 100);
+        let color = crate::util::hex_to_color(color)
+            .map(crate::util::color_to_hex)
+            .context("Invalid highlight color")?;
+        if crate::theme::default_colors()
+            .iter()
+            .any(|base| base == &color)
+        {
+            self.conn.execute(
+                "DELETE FROM colors WHERE value = ?1 COLLATE NOCASE",
+                [color],
+            )?;
+            return Ok(());
+        }
+        // Keep the ordering strictly monotonic even when several colours are
+        // recorded within the same second, so pruning never drops a fresh one.
+        let next: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(used_at), 0) + 1 FROM colors",
+            [],
+            |row| row.get(0),
+        )?;
+        let used_at = now_ts().max(next);
         self.conn.execute(
             "INSERT INTO colors (value, used_at) VALUES (?1, ?2)
              ON CONFLICT(value) DO UPDATE SET used_at = excluded.used_at",
-            params![color, now_ts()],
+            params![color, used_at],
         )?;
         self.conn.execute(
             "DELETE FROM colors WHERE value NOT IN
-                (SELECT value FROM colors ORDER BY used_at DESC LIMIT 10)",
-            [],
+                (SELECT value FROM colors ORDER BY used_at DESC LIMIT ?1)",
+            [limit as i64],
         )?;
         Ok(())
     }
 
-    pub fn recent_colors(&self) -> Result<Vec<String>> {
+    pub fn recent_colors(&self, limit: usize) -> Result<Vec<String>> {
+        let limit = limit.clamp(5, 100);
         let mut statement = self
             .conn
-            .prepare("SELECT value FROM colors ORDER BY used_at DESC LIMIT 8")?;
+            .prepare("SELECT value FROM colors ORDER BY used_at DESC")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        let mut colors = Vec::new();
+        let mut colors = Vec::with_capacity(limit);
+        let mut seen = std::collections::HashSet::new();
         for color in rows {
-            colors.push(color?);
+            let Ok(color) = color else {
+                continue;
+            };
+            let Some(color) = crate::util::hex_to_color(&color).map(crate::util::color_to_hex)
+            else {
+                continue;
+            };
+            if crate::theme::default_colors()
+                .iter()
+                .any(|base| base == &color)
+            {
+                continue;
+            }
+            if seen.insert(color.clone()) {
+                colors.push(color);
+                if colors.len() == limit {
+                    break;
+                }
+            }
         }
         Ok(colors)
+    }
+
+    /// Trim the persisted colour history after the limit is lowered.
+    pub fn prune_colors(&self, limit: usize) -> Result<()> {
+        let limit = limit.clamp(5, 100);
+        for color in crate::theme::default_colors() {
+            self.conn.execute(
+                "DELETE FROM colors WHERE value = ?1 COLLATE NOCASE",
+                [color],
+            )?;
+        }
+        self.conn.execute(
+            "DELETE FROM colors WHERE value NOT IN
+                (SELECT value FROM colors ORDER BY used_at DESC LIMIT ?1)",
+            [limit as i64],
+        )?;
+        Ok(())
     }
 
     pub fn add_session(
@@ -538,10 +609,10 @@ impl Store {
 
     pub fn history(&self, limit: i64) -> Result<Vec<HistoryEntry>> {
         let mut statement = self.conn.prepare(
-            "SELECT s.book_id, b.title, b.author, b.cover,
+            "SELECT s.book_id, b.title, b.author,
                     date(s.started_at, 'unixepoch', 'localtime') AS day,
-                    MIN(s.start_page, s.end_page) AS first_page,
-                    MAX(s.start_page, s.end_page) AS last_page,
+                    MIN(MIN(s.start_page), MIN(s.end_page)) AS first_page,
+                    MAX(MAX(s.start_page), MAX(s.end_page)) AS last_page,
                     SUM(s.seconds) AS seconds,
                     MAX(s.ended_at) AS last_at
              FROM sessions s
@@ -555,12 +626,11 @@ impl Store {
                 book_id: row.get(0)?,
                 title: row.get(1)?,
                 author: row.get(2)?,
-                cover: row.get(3)?,
-                day: row.get(4)?,
-                start_page: row.get(5)?,
-                end_page: row.get(6)?,
-                seconds: row.get(7)?,
-                last_at: row.get(8)?,
+                day: row.get(3)?,
+                start_page: row.get(4)?,
+                end_page: row.get(5)?,
+                seconds: row.get(6)?,
+                last_at: row.get(7)?,
             })
         })?;
         let mut entries = Vec::new();
@@ -746,5 +816,56 @@ mod tests {
         assert_eq!(stats.pages_read, 11);
         assert_eq!(store.history(10).unwrap()[0].start_page, 1);
         assert_eq!(store.history(10).unwrap()[0].end_page, 12);
+    }
+
+    #[test]
+    fn history_aggregates_pages_across_sessions() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let doc = Document {
+            title: "Test".into(),
+            author: "Author".into(),
+            chapters: vec![crate::model::Chapter {
+                title: "One".into(),
+                blocks: vec![crate::model::Block::paragraph("hello")],
+            }],
+            source_path: PathBuf::from("C:/books/history.epub"),
+            ..Default::default()
+        };
+        let id = store.upsert_book(&doc).unwrap();
+        let now = now_ts();
+        // Same day, pages move backwards then forwards: the day must span 5..=20.
+        store
+            .add_session(id, now - 900, now - 600, 10, 5, 120)
+            .unwrap();
+        store.add_session(id, now - 300, now, 20, 15, 150).unwrap();
+        let history = store.history(10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].start_page, 5);
+        assert_eq!(history[0].end_page, 20);
+        assert_eq!(history[0].seconds, 270);
+    }
+
+    #[test]
+    fn color_history_deduplicates_and_respects_limit() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        for index in 0..30 {
+            let color = format!("#{:06X}", index * 1000);
+            store.record_color(&color, 20).unwrap();
+        }
+        // Recording an old colour again refreshes it instead of duplicating it.
+        store.record_color("#000000", 20).unwrap();
+        store.record_color("#aabbcc", 20).unwrap();
+        store.record_color("#AABBCC", 20).unwrap();
+        store.record_color("#f6d365", 20).unwrap(); // Permanent base colors stay separate.
+        let colors = store.recent_colors(20).unwrap();
+        assert_eq!(colors.len(), 20);
+        assert_eq!(colors[0], "#AABBCC");
+        assert!(!colors.contains(&"#F6D365".to_string()));
+        assert_eq!(colors.iter().filter(|color| *color == "#AABBCC").count(), 1);
+        let unique: std::collections::HashSet<_> = colors.iter().collect();
+        assert_eq!(unique.len(), colors.len());
+
+        store.prune_colors(5).unwrap();
+        assert_eq!(store.recent_colors(100).unwrap().len(), 5);
     }
 }

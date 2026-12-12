@@ -151,10 +151,13 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
             blocks,
         }],
         cover: None,
+        images: Default::default(),
+        notes: Default::default(),
         source_path: path.to_path_buf(),
         source_size: bytes.len() as u64,
         source_mtime: 0,
         cache_key: String::new(),
+        char_count_cache: Default::default(),
     })
 }
 

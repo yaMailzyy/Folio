@@ -1,7 +1,9 @@
 //! Core document model shared by every parser and by the reader.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -123,16 +125,29 @@ impl Block {
     }
 
     pub fn text(&self) -> String {
-        let mut out = String::new();
+        let capacity: usize = self.inlines.iter().map(|inline| inline.text.len()).sum();
+        let mut out = String::with_capacity(capacity);
         for inline in &self.inlines {
             out.push_str(&inline.text);
         }
         out
     }
 
+    /// Number of characters without materializing the concatenated text.
+    /// An image occupies a single layout slot even though it has no text.
+    pub fn char_count(&self) -> usize {
+        if matches!(self.kind, BlockKind::Image(_)) {
+            return 1;
+        }
+        self.inlines
+            .iter()
+            .map(|inline| inline.text.chars().count())
+            .sum()
+    }
+
     pub fn is_empty(&self) -> bool {
         match self.kind {
-            BlockKind::Rule => false,
+            BlockKind::Rule | BlockKind::Image(_) => false,
             _ => self.inlines.iter().all(|i| i.text.trim().is_empty()),
         }
     }
@@ -153,34 +168,102 @@ pub struct Document {
     pub chapters: Vec<Chapter>,
     /// Normalized PNG cover bytes, if the source had one.
     pub cover: Option<Vec<u8>>,
+    /// Inline illustrations keyed by the id/href used in the source document.
+    #[serde(default)]
+    pub images: HashMap<String, Vec<u8>>,
+    /// Footnote and endnote texts keyed by their anchor id. The reader shows
+    /// these in a tooltip when the pointer rests on a reference such as `[1]`.
+    #[serde(default)]
+    pub notes: HashMap<String, String>,
     pub source_path: PathBuf,
     pub source_size: u64,
     pub source_mtime: i64,
     pub cache_key: String,
+    /// Lazily built character counts for hot progress/page calculations.
+    /// Parsers and callers should finish mutating `chapters` before using the
+    /// document; call `invalidate_char_count_cache` after intentional edits.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub char_count_cache: OnceLock<DocumentCharIndex>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DocumentCharIndex {
+    chapter_counts: Vec<usize>,
+    chapter_starts: Vec<usize>,
+    block_counts: Vec<Vec<usize>>,
+    total_chars: usize,
 }
 
 impl Document {
+    fn char_index(&self) -> &DocumentCharIndex {
+        self.char_count_cache.get_or_init(|| {
+            let mut index = DocumentCharIndex {
+                chapter_counts: Vec::with_capacity(self.chapters.len()),
+                chapter_starts: Vec::with_capacity(self.chapters.len()),
+                block_counts: Vec::with_capacity(self.chapters.len()),
+                total_chars: 0,
+            };
+            for chapter in &self.chapters {
+                index.chapter_starts.push(index.total_chars);
+                let blocks: Vec<usize> = chapter.blocks.iter().map(Block::char_count).collect();
+                let count = blocks.iter().sum::<usize>() + blocks.len().saturating_sub(1);
+                index.chapter_counts.push(count);
+                index.block_counts.push(blocks);
+                index.total_chars += count;
+            }
+            index
+        })
+    }
+
+    /// Drop cached lengths after mutating chapters or block text.
+    pub fn invalidate_char_count_cache(&mut self) {
+        let _ = self.char_count_cache.take();
+    }
+
     pub fn total_chars(&self) -> usize {
-        self.chapters
-            .iter()
-            .map(|c| chapter_char_count(c, "\n"))
-            .sum()
+        self.char_index().total_chars
     }
 
     pub fn chapter_char_count(&self, chapter: usize) -> usize {
-        self.chapters
+        self.char_index()
+            .chapter_counts
             .get(chapter)
-            .map(|c| chapter_char_count(c, "\n"))
+            .copied()
             .unwrap_or(0)
     }
 
     /// Character offset of a chapter, relative to the whole book.
     pub fn chapter_start_chars(&self, chapter: usize) -> usize {
-        self.chapters
-            .iter()
-            .take(chapter)
-            .map(|c| chapter_char_count(c, "\n"))
-            .sum()
+        self.char_index()
+            .chapter_starts
+            .get(chapter)
+            .copied()
+            .unwrap_or_else(|| self.total_chars())
+    }
+
+    /// Character offset of a locator relative to the start of the whole book.
+    ///
+    /// The offset follows the same layout used by the reader: blocks are joined
+    /// with a single newline, so every block contributes its own characters plus
+    /// one separator (except the first block of a chapter).
+    pub fn locator_char_offset(&self, locator: Locator) -> usize {
+        if self.chapters.is_empty() {
+            return 0;
+        }
+        let index = self.char_index();
+        let chapter_index = locator.chapter.min(self.chapters.len() - 1);
+        let mut chars = index.chapter_starts[chapter_index];
+        let chapter = &self.chapters[chapter_index];
+        if chapter.blocks.is_empty() {
+            return chars;
+        }
+        let block_index = locator.block.min(chapter.blocks.len() - 1);
+        let lengths = &index.block_counts[chapter_index];
+        for length in lengths.iter().take(block_index) {
+            chars += length + 1;
+        }
+        chars + locator.offset.min(lengths[block_index])
     }
 
     /// Global progress as a value in `0.0..=1.0`.
@@ -188,26 +271,14 @@ impl Document {
         if self.chapters.is_empty() {
             return 0.0;
         }
-        let chapter = locator.chapter.min(self.chapters.len() - 1);
         let total = self.total_chars().max(1) as f64;
-        let within = self.chapter_char_count(chapter).max(1) as f64;
-        let block_count = self.chapters[chapter].blocks.len().max(1);
-        let chapter_fraction = (locator.block as f64 / block_count as f64).clamp(0.0, 1.0);
-        let chars = self.chapter_start_chars(chapter) as f64 + within * chapter_fraction;
-        (chars / total).clamp(0.0, 1.0) as f32
+        (self.locator_char_offset(locator) as f64 / total).clamp(0.0, 1.0) as f32
     }
 
     /// Convert a locator into a whole-book page estimate (1-based).
     pub fn estimated_page(&self, locator: Locator) -> i64 {
-        let start = self.chapter_start_chars(locator.chapter) as f64;
-        let block_chars = self
-            .chapters
-            .get(locator.chapter)
-            .and_then(|c| c.blocks.get(locator.block))
-            .map(|b| b.text().chars().count())
-            .unwrap_or(0) as f64;
-        let offset = block_chars.min(locator.offset as f64);
-        let page = (start + offset) / CHARS_PER_PAGE_ESTIMATE;
+        let chars = self.locator_char_offset(locator) as f64;
+        let page = chars / CHARS_PER_PAGE_ESTIMATE;
         page.floor() as i64 + 1
     }
 
@@ -218,14 +289,14 @@ impl Document {
     }
 
     pub fn find_chapter_by_offset(&self, chars: usize) -> Locator {
+        let index = self.char_index();
         let mut remaining = chars;
-        for (ci, chapter) in self.chapters.iter().enumerate() {
-            let length = chapter_char_count(chapter, "\n");
+        for (ci, _chapter) in self.chapters.iter().enumerate() {
+            let length = index.chapter_counts[ci];
             if remaining < length || ci + 1 == self.chapters.len() {
                 let mut block_offset = remaining;
-                for (bi, block) in chapter.blocks.iter().enumerate() {
-                    let block_len = block.text().chars().count();
-                    if block_offset <= block_len || bi + 1 == chapter.blocks.len() {
+                for (bi, &block_len) in index.block_counts[ci].iter().enumerate() {
+                    if block_offset <= block_len || bi + 1 == index.block_counts[ci].len() {
                         return Locator {
                             chapter: ci,
                             block: bi,
@@ -291,10 +362,7 @@ impl Locator {
             return;
         }
         self.block = self.block.min(blocks - 1);
-        let len = document.chapters[self.chapter].blocks[self.block]
-            .text()
-            .chars()
-            .count();
+        let len = document.chapters[self.chapter].blocks[self.block].char_count();
         self.offset = self.offset.min(len);
     }
 }
@@ -307,7 +375,7 @@ pub fn chapter_char_count(chapter: &Chapter, separator: &str) -> usize {
         if i > 0 {
             count += sep;
         }
-        count += block.text().chars().count();
+        count += block.char_count();
     }
     count
 }
@@ -323,9 +391,15 @@ pub fn chapter_layout_text(chapter: &Chapter, separator: &str) -> (String, Vec<R
             chars += separator.chars().count();
         }
         let start = chars;
-        for inline in &block.inlines {
-            text.push_str(&inline.text);
-            chars += inline.text.chars().count();
+        if matches!(block.kind, BlockKind::Image(_)) {
+            // Images occupy one transparent placeholder char in the galley.
+            text.push('\u{00A0}');
+            chars += 1;
+        } else {
+            for inline in &block.inlines {
+                text.push_str(&inline.text);
+                chars += inline.text.chars().count();
+            }
         }
         ranges.push(start..chars);
     }
@@ -355,6 +429,101 @@ mod tests {
         let locator = Locator::new(0, 1, 2);
         assert_eq!(doc.estimated_page(locator), 1);
         assert!(doc.progress(locator) > 0.0);
+    }
+
+    #[test]
+    fn progress_counts_real_block_lengths() {
+        let doc = Document {
+            chapters: vec![
+                Chapter {
+                    title: "One".into(),
+                    blocks: vec![Block::paragraph("aaaa"), Block::paragraph("bbbbbbbb")],
+                },
+                Chapter {
+                    title: "Two".into(),
+                    blocks: vec![Block::paragraph("cccc"), Block::paragraph("dddddd")],
+                },
+            ],
+            ..Default::default()
+        };
+        // Chapter 0 layout: "aaaa\nbbbbbbbb" (4 + 1 + 8 = 13 chars).
+        // Chapter 1 starts at 13: "cccc\ndddddd" (4 + 1 + 6 = 11 chars).
+        assert_eq!(doc.total_chars(), 24);
+        assert_eq!(doc.locator_char_offset(Locator::new(0, 0, 0)), 0);
+        assert_eq!(doc.locator_char_offset(Locator::new(0, 1, 0)), 5);
+        assert_eq!(doc.locator_char_offset(Locator::new(0, 1, 4)), 9);
+        assert_eq!(doc.locator_char_offset(Locator::new(1, 0, 0)), 13);
+        assert_eq!(doc.locator_char_offset(Locator::new(1, 1, 2)), 20);
+
+        let early = doc.progress(Locator::new(0, 0, 0));
+        let middle = doc.progress(Locator::new(0, 1, 4));
+        let late = doc.progress(Locator::new(1, 1, 6));
+        assert!((early - 0.0).abs() < f32::EPSILON);
+        assert!((middle - 9.0 / 24.0).abs() < 1e-6);
+        assert!((late - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn estimated_page_uses_offsets_and_previous_blocks() {
+        let blocks: Vec<Block> = (0..4)
+            .map(|_| Block::paragraph("x".repeat(1_000)))
+            .collect();
+        let doc = Document {
+            chapters: vec![
+                Chapter {
+                    title: "One".into(),
+                    blocks: blocks.clone(),
+                },
+                Chapter {
+                    title: "Two".into(),
+                    blocks: blocks.clone(),
+                },
+            ],
+            ..Default::default()
+        };
+        // First chapter has 4 * 1000 + 3 separators = 4003 chars.
+        assert_eq!(doc.chapter_char_count(0), 4_003);
+        assert_eq!(doc.estimated_page(Locator::new(0, 0, 0)), 1);
+        assert_eq!(doc.estimated_page(Locator::new(0, 0, 1_000)), 1);
+        // The second block starts after 1000 chars and one separator.
+        assert_eq!(doc.estimated_page(Locator::new(0, 1, 699)), 2);
+        // Third block starts at 2002 chars -> page 2.
+        assert_eq!(doc.estimated_page(Locator::new(0, 2, 0)), 2);
+        // Second chapter starts at 4003 chars -> page 3.
+        assert_eq!(doc.estimated_page(Locator::new(1, 0, 0)), 3);
+        assert_eq!(doc.estimated_page(Locator::new(1, 1, 699)), 4);
+        assert_eq!(doc.estimated_page(Locator::new(1, 3, 0)), 5);
+    }
+
+    #[test]
+    fn character_count_cache_can_be_invalidated_after_edits() {
+        let mut doc = Document {
+            chapters: vec![Chapter {
+                title: "One".into(),
+                blocks: vec![Block::paragraph("abc")],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(doc.total_chars(), 3);
+        doc.chapters[0].blocks[0] = Block::paragraph("expanded");
+        doc.invalidate_char_count_cache();
+        assert_eq!(doc.total_chars(), 8);
+    }
+
+    #[test]
+    fn document_length_cache_is_omitted_from_serialized_data() {
+        let doc = Document {
+            chapters: vec![Chapter {
+                title: "One".into(),
+                blocks: vec![Block::paragraph("cached text")],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(doc.total_chars(), 11);
+        let bytes = bincode::serialize(&doc).unwrap();
+        let decoded: Document = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(decoded.total_chars(), 11);
+        assert_eq!(decoded.estimated_page(Locator::new(0, 0, 6)), 1);
     }
 
     #[test]

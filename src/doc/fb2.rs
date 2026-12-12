@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -6,6 +7,21 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader;
 
 use crate::model::{Block, BlockKind, Chapter, Document, Format, Inline, InlineStyle};
+
+/// A single embedded illustration over this size is ignored, so a malformed
+/// book cannot exhaust memory while it is being parsed.
+const MAX_INLINE_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+/// Total budget for inline illustrations kept in a document.
+const MAX_INLINE_IMAGES_TOTAL: usize = 96 * 1024 * 1024;
+/// Longest note text shown in the hover tooltip.
+const MAX_NOTE_CHARS: usize = 2_000;
+
+#[derive(Default)]
+struct AnchorCapture {
+    id: String,
+    depth: usize,
+    text: String,
+}
 
 #[derive(Clone, Copy)]
 enum MetaField {
@@ -56,10 +72,13 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
         language: String::new(),
         chapters: Vec::new(),
         cover: None,
+        images: HashMap::new(),
+        notes: HashMap::new(),
         source_path: path.to_path_buf(),
         source_size: bytes.len() as u64,
         source_mtime: 0,
         cache_key: String::new(),
+        char_count_cache: Default::default(),
     };
     let mut authors: Vec<String> = Vec::new();
     let mut author = AuthorBuffer::default();
@@ -78,9 +97,16 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
     let mut quote_depth = 0usize;
 
     let mut cover_href: Option<String> = None;
-    let mut cover_binary_id: String = String::new();
+    let mut binary_id = String::new();
     let mut binary_data = String::new();
     let mut in_binary = false;
+    let mut binary_oversized = false;
+    let mut image_budget = 0usize;
+
+    // Footnote bodies are parsed for their text but must not become chapters.
+    let mut notes_body_depth = 0usize;
+    let mut element_depth = 0usize;
+    let mut anchors: Vec<AnchorCapture> = Vec::new();
 
     let mut buf = Vec::new();
     loop {
@@ -89,8 +115,19 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
             .context("Malformed FB2 XML")?;
         match event {
             Event::Start(e) => {
+                element_depth += 1;
                 let local = e.local_name();
                 let name = local.as_ref();
+                if notes_body_depth > 0
+                    && let Some(id) = attr_value(&e, "id")
+                    && !id.is_empty()
+                {
+                    anchors.push(AnchorCapture {
+                        id,
+                        depth: element_depth,
+                        text: String::new(),
+                    });
+                }
                 match name {
                     "description" => in_description += 1,
                     "title-info" if in_description > 0 => in_title_info += 1,
@@ -122,20 +159,32 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
                             cover_href = Some(href);
                         }
                     }
-                    "binary" => {
-                        let id = attr_value(&e, "id").unwrap_or_default();
-                        let wanted = cover_href
-                            .as_deref()
-                            .map(|h| h.trim_start_matches('#'))
-                            .unwrap_or("");
-                        if !wanted.is_empty() && id == wanted {
-                            in_binary = true;
-                            cover_binary_id = id;
-                            binary_data.clear();
+                    "body" => {
+                        let body_name = attr_value(&e, "name")
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        if matches!(body_name.as_str(), "notes" | "footnotes" | "comments") {
+                            if notes_body_depth == 0 {
+                                flush_block(&mut current, &mut block);
+                                finish_chapter(&mut doc.chapters, &mut current);
+                            }
+                            notes_body_depth += 1;
                         }
                     }
+                    "binary" => {
+                        in_binary = true;
+                        binary_id = attr_value(&e, "id").unwrap_or_default();
+                        binary_data.clear();
+                        binary_oversized = false;
+                    }
                     "section" => {
-                        finish_chapter(&mut doc.chapters, &mut current);
+                        if notes_body_depth == 0 {
+                            finish_chapter(&mut doc.chapters, &mut current);
+                        }
+                    }
+                    "title" if notes_body_depth > 0 => push_capture_space(&mut anchors),
+                    "p" | "subtitle" | "v" | "text" if notes_body_depth > 0 => {
+                        push_capture_space(&mut anchors)
                     }
                     "title" if in_description == 0 => {
                         in_title += 1;
@@ -170,6 +219,9 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
                             inlines: Vec::new(),
                         });
                     }
+                    "image" if in_description == 0 && in_title == 0 && notes_body_depth == 0 => {
+                        push_image_block(&mut current, &mut block, &e);
+                    }
                     "cite" | "epigraph" => quote_depth += 1,
                     "strong" => push_style(&mut styles, |s| s.bold = true),
                     "emphasis" => push_style(&mut styles, |s| s.italic = true),
@@ -202,13 +254,22 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
                             cover_href = Some(href);
                         }
                     }
-                    "empty-line" if in_title == 0 => {
+                    "empty-line" if in_title == 0 && notes_body_depth == 0 => {
                         flush_block(&mut current, &mut block);
+                    }
+                    "image" if in_description == 0 && in_title == 0 && notes_body_depth == 0 => {
+                        push_image_block(&mut current, &mut block, &e);
                     }
                     _ => {}
                 }
             }
             Event::End(e) => {
+                // Finish capturing the text of any note anchor that ends here.
+                while anchors.last().is_some_and(|a| a.depth == element_depth) {
+                    if let Some(capture) = anchors.pop() {
+                        store_note(&mut doc.notes, capture);
+                    }
+                }
                 let local = e.local_name();
                 let name = local.as_ref();
                 match name {
@@ -228,23 +289,29 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
                     }
                     "binary" if in_binary => {
                         in_binary = false;
-                        if !cover_binary_id.is_empty() {
+                        if !binary_oversized && !binary_id.is_empty() {
                             let cleaned: String =
                                 binary_data.chars().filter(|c| !c.is_whitespace()).collect();
                             if let Ok(bytes) =
                                 base64::engine::general_purpose::STANDARD.decode(cleaned)
+                                && bytes.len() <= MAX_INLINE_IMAGE_BYTES
+                                && image_budget + bytes.len() <= MAX_INLINE_IMAGES_TOTAL
                             {
-                                doc.cover = Some(bytes);
+                                image_budget += bytes.len();
+                                doc.images.insert(std::mem::take(&mut binary_id), bytes);
                             }
                         }
                         binary_data.clear();
                     }
+                    "body" => {
+                        notes_body_depth = notes_body_depth.saturating_sub(1);
+                    }
                     "section" => {
-                        if !current.blocks.is_empty() {
+                        if notes_body_depth == 0 && !current.blocks.is_empty() {
                             finish_chapter(&mut doc.chapters, &mut current);
                         }
                     }
-                    "title" if in_description == 0 => {
+                    "title" if in_description == 0 && notes_body_depth == 0 => {
                         in_title = in_title.saturating_sub(1);
                         let title = collapse(&title_buf);
                         if !title.is_empty() && current.title.is_empty() {
@@ -252,12 +319,12 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
                         }
                     }
                     "p" => {
-                        if in_title == 0 {
+                        if in_title == 0 && notes_body_depth == 0 {
                             flush_block(&mut current, &mut block);
                         }
                     }
                     "subtitle" | "v" | "text" => {
-                        if in_title == 0 {
+                        if in_title == 0 && notes_body_depth == 0 {
                             flush_block(&mut current, &mut block);
                         }
                     }
@@ -269,6 +336,7 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
                     }
                     _ => {}
                 }
+                element_depth = element_depth.saturating_sub(1);
             }
             Event::Text(text) => {
                 let value = text.as_ref().to_string();
@@ -286,8 +354,9 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
                     in_binary,
                     &value,
                 );
+                capture_anchor_text(&mut anchors, notes_body_depth, &value);
                 if in_binary {
-                    binary_data.push_str(&value);
+                    append_binary(&mut binary_data, &mut binary_oversized, &value);
                 }
             }
             Event::CData(text) => {
@@ -306,8 +375,9 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
                     in_binary,
                     &value,
                 );
+                capture_anchor_text(&mut anchors, notes_body_depth, &value);
                 if in_binary {
-                    binary_data.push_str(&value);
+                    append_binary(&mut binary_data, &mut binary_oversized, &value);
                 }
             }
             Event::GeneralRef(reference) => {
@@ -326,8 +396,9 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
                     in_binary,
                     &value,
                 );
+                capture_anchor_text(&mut anchors, notes_body_depth, &value);
                 if in_binary {
-                    binary_data.push_str(&value);
+                    append_binary(&mut binary_data, &mut binary_oversized, &value);
                 }
             }
             Event::Eof => break,
@@ -340,6 +411,15 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
     finish_chapter(&mut doc.chapters, &mut current);
     if !authors.is_empty() {
         doc.author = authors.join(", ");
+    }
+
+    // The cover image is just another `<binary>`; resolve it after the whole
+    // file has been read so its position in the document does not matter.
+    if let Some(href) = cover_href {
+        let id = href.trim().trim_start_matches('#');
+        if let Some(bytes) = doc.images.get(id) {
+            doc.cover = Some(bytes.clone());
+        }
     }
 
     if doc.chapters.is_empty() && !doc.title.is_empty() {
@@ -431,12 +511,112 @@ fn push_style(styles: &mut Vec<InlineStyle>, mutate: impl FnOnce(&mut InlineStyl
     styles.push(style);
 }
 
+/// Append the visible content of a note element to every open anchor inside a
+/// notes body. Anchors are opened for elements carrying an `id`.
+fn capture_anchor_text(anchors: &mut [AnchorCapture], notes_body_depth: usize, value: &str) {
+    if notes_body_depth == 0 {
+        return;
+    }
+    for anchor in anchors.iter_mut() {
+        anchor.text.push_str(value);
+    }
+}
+
+/// Separate paragraphs/titles inside a note so their text does not run
+/// together in the tooltip.
+fn push_capture_space(anchors: &mut [AnchorCapture]) {
+    for anchor in anchors.iter_mut() {
+        if !anchor.text.is_empty() && !anchor.text.chars().last().is_some_and(char::is_whitespace) {
+            anchor.text.push(' ');
+        }
+    }
+}
+
+fn store_note(notes: &mut HashMap<String, String>, capture: AnchorCapture) {
+    let mut text = collapse(&capture.text);
+    if text.is_empty() {
+        return;
+    }
+    if let Some(rest) = strip_note_marker(&text, &capture.id) {
+        text = rest;
+    }
+    if text.chars().count() > MAX_NOTE_CHARS {
+        text = text.chars().take(MAX_NOTE_CHARS).collect();
+        text.push('…');
+    }
+    notes.entry(capture.id).or_insert(text);
+}
+
+/// Drop a leading marker such as `1`, `1.` or `[1]` that merely repeats the
+/// reference number already visible in the text. The marker must match the
+/// trailing digits of the anchor id (for example `n_7` → `7`), so a note that
+/// genuinely starts with a year is left alone.
+fn strip_note_marker(text: &str, id: &str) -> Option<String> {
+    let expected: String = id
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if expected.is_empty() {
+        return None;
+    }
+    let mut parts = text.splitn(2, char::is_whitespace);
+    let first = parts.next()?;
+    let rest = parts.next()?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let marker = first.trim_matches(|c: char| {
+        matches!(c, '[' | ']' | '(' | ')' | '.' | ',' | ':' | '-' | '–' | '—')
+    });
+    (marker == expected).then(|| rest.to_string())
+}
+
+fn push_image_block(current: &mut Chapter, block: &mut Option<Block>, e: &BytesStart<'_>) {
+    let Some(href) = attr_value(e, "href") else {
+        return;
+    };
+    let id = href.trim().trim_start_matches('#').to_string();
+    if id.is_empty() {
+        return;
+    }
+    // An image inline may sit between two text runs of the same paragraph.
+    // Keep a paragraph open after the image so the trailing text is not lost.
+    let continuation = block.is_some();
+    flush_block(current, block);
+    current.blocks.push(Block {
+        kind: BlockKind::Image(id),
+        inlines: Vec::new(),
+    });
+    if continuation {
+        *block = Some(Block {
+            kind: BlockKind::Paragraph,
+            inlines: Vec::new(),
+        });
+    }
+}
+
+fn append_binary(data: &mut String, oversized: &mut bool, value: &str) {
+    if *oversized {
+        return;
+    }
+    data.push_str(value);
+    // Base64 is ~4/3 of the decoded size; 2x leaves comfortable headroom.
+    if data.len() > MAX_INLINE_IMAGE_BYTES.saturating_mul(2) {
+        *oversized = true;
+        data.clear();
+    }
+}
+
 fn flush_block(current: &mut Chapter, block: &mut Option<Block>) {
     let Some(mut finished) = block.take() else {
         return;
     };
     finished.inlines = normalize_inlines(finished.inlines);
-    if finished.inlines.is_empty() {
+    if finished.inlines.is_empty() && !matches!(finished.kind, BlockKind::Image(_)) {
         return;
     }
     current.blocks.push(finished);
@@ -569,6 +749,44 @@ mod tests {
                 .inlines
                 .iter()
                 .any(|i| i.style.italic)
+        );
+    }
+
+    #[test]
+    fn parses_images_cover_and_notes() {
+        let xml = r##"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">
+<description><title-info><book-title>Illustrated</book-title></title-info>
+<coverpage><image l:href="#cover"/></coverpage></description>
+<body><section><title><p>Chapter</p></title>
+<p>Text with a reference <a l:href="#n1">[1]</a> and a picture.</p>
+<image l:href="#pic1"/>
+</section></body>
+<body name="notes"><section id="n1"><title><p>1</p></title><p>The note body.</p></section></body>
+<binary id="pic1" content-type="image/png">QUJD</binary>
+<binary id="cover" content-type="image/png">QUJD</binary>
+</FictionBook>"##;
+        let doc = parse(xml.as_bytes(), Path::new("test.fb2")).unwrap();
+        assert_eq!(doc.chapters.len(), 1, "notes must not become a chapter");
+        assert_eq!(doc.images.get("pic1"), Some(&b"ABC".to_vec()));
+        assert_eq!(doc.cover.as_deref(), Some(b"ABC".as_slice()));
+        assert_eq!(
+            doc.notes.get("n1").map(String::as_str),
+            Some("The note body.")
+        );
+        assert!(
+            doc.chapters[0]
+                .blocks
+                .iter()
+                .any(|b| matches!(&b.kind, BlockKind::Image(id) if id == "pic1")),
+            "the image reference should become an image block"
+        );
+        assert!(
+            doc.chapters[0]
+                .blocks
+                .iter()
+                .flat_map(|b| &b.inlines)
+                .any(|inline| inline.style.link.as_deref() == Some("#n1"))
         );
     }
 }

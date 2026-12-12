@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use chrono::NaiveDate;
 use eframe::CreationContext;
@@ -15,11 +16,19 @@ use crate::fonts::{self, Families};
 use crate::import::{self, Importer};
 use crate::model::{Document, Locator};
 use crate::reader::{Reader, SearchHit};
-use crate::store::{BookRecord, Bookmark, HistoryEntry, Stats, Store};
-use crate::theme::{self, FontChoice, Palette, Settings, SortMode, ThemePreset};
+use crate::store::{BookRecord, HistoryEntry, Stats, Store};
+use crate::theme::{
+    self, Columns, FontChoice, Palette, ReadingMode, Settings, SortMode, ThemePreset,
+};
 use crate::util::{
     format_bytes, format_duration, format_duration_long, hex_to_color, initials, mix, truncate,
 };
+
+/// Longest edge used when decoding a cover into a GPU texture. The database
+/// keeps a 640x960 normalized cover, but the library only ever displays small
+/// cards, so uploading a downscaled copy saves a lot of idle VRAM/RAM.
+const COVER_TEXTURE_MAX: u32 = 320;
+const THUMB_TEXTURE_MAX: u32 = 96;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
@@ -48,6 +57,13 @@ struct BookmarkDraft {
     note: String,
 }
 
+/// A book parse that is running on a background thread.
+struct OpenJob {
+    book_id: i64,
+    title: String,
+    receiver: Receiver<Result<Document, String>>,
+}
+
 enum CardAction {
     None,
     Open,
@@ -61,7 +77,9 @@ pub struct FolioApp {
     store: Store,
     books: Vec<BookRecord>,
     covers: HashMap<i64, Option<TextureHandle>>,
+    thumbs: HashMap<i64, Option<TextureHandle>>,
     importer: Importer,
+    open_job: Option<OpenJob>,
     reader: Option<Reader>,
     view: View,
     sidebar_tab: SidebarTab,
@@ -79,6 +97,9 @@ pub struct FolioApp {
     highlight_color: Option<String>,
     note_target: Option<i64>,
     note_buffer: String,
+    user_colors: Vec<String>,
+    custom_rgb: [u8; 3],
+    custom_hex: String,
     toasts: Vec<Toast>,
     time: f64,
 }
@@ -106,7 +127,9 @@ impl FolioApp {
             store,
             books: Vec::new(),
             covers: HashMap::new(),
+            thumbs: HashMap::new(),
             importer: Importer::new(),
+            open_job: None,
             reader: None,
             view: View::Library,
             sidebar_tab: SidebarTab::Contents,
@@ -124,9 +147,13 @@ impl FolioApp {
             highlight_color: None,
             note_target: None,
             note_buffer: String::new(),
+            user_colors: Vec::new(),
+            custom_rgb: [246, 211, 101],
+            custom_hex: "#F6D365".into(),
             toasts: Vec::new(),
             time: 0.0,
         };
+        app.ensure_user_colors();
         app.reload_books();
         if !initial.is_empty() {
             app.importer.submit(initial, true);
@@ -152,6 +179,56 @@ impl FolioApp {
         self.sort_books();
         let alive: std::collections::HashSet<i64> = self.books.iter().map(|b| b.id).collect();
         self.covers.retain(|id, _| alive.contains(id));
+        self.thumbs.retain(|id, _| alive.contains(id));
+    }
+
+    fn ensure_user_colors(&mut self) {
+        self.user_colors = self
+            .store
+            .recent_colors(self.settings.color_history_limit())
+            .unwrap_or_default();
+    }
+
+    /// Load and cache the full-size card cover for one book.
+    fn ensure_cover(&mut self, ctx: &egui::Context, book_id: i64) {
+        if self.covers.contains_key(&book_id) {
+            return;
+        }
+        let texture = self
+            .store
+            .book_cover(book_id)
+            .ok()
+            .flatten()
+            .and_then(|bytes| {
+                decode_texture(
+                    ctx,
+                    format!("folio-cover-{book_id}"),
+                    &bytes,
+                    COVER_TEXTURE_MAX,
+                )
+            });
+        self.covers.insert(book_id, texture);
+    }
+
+    /// Load and cache a small cover for the history list.
+    fn ensure_thumb(&mut self, ctx: &egui::Context, book_id: i64) {
+        if self.thumbs.contains_key(&book_id) {
+            return;
+        }
+        let texture = self
+            .store
+            .book_cover(book_id)
+            .ok()
+            .flatten()
+            .and_then(|bytes| {
+                decode_texture(
+                    ctx,
+                    format!("folio-thumb-{book_id}"),
+                    &bytes,
+                    THUMB_TEXTURE_MAX,
+                )
+            });
+        self.thumbs.insert(book_id, texture);
     }
 
     fn sort_books(&mut self) {
@@ -176,6 +253,8 @@ impl FolioApp {
         if self.applied == self.settings {
             return;
         }
+        let color_limit_changed =
+            self.applied.color_history_limit() != self.settings.color_history_limit();
         if self.applied.font != self.settings.font {
             self.families = fonts::install(ctx, self.settings.font);
         }
@@ -185,6 +264,14 @@ impl FolioApp {
         self.settings.apply(ctx, &self.families);
         self.settings.save();
         self.applied = self.settings.clone();
+        if color_limit_changed {
+            let _ = self.store.prune_colors(self.settings.color_history_limit());
+            self.ensure_user_colors();
+            if let Some(reader) = &mut self.reader {
+                reader.color_limit = self.settings.color_history_limit();
+                reader.colors = self.user_colors.clone();
+            }
+        }
     }
 
     fn poll_imports(&mut self) {
@@ -196,6 +283,10 @@ impl FolioApp {
                     let path = result.path.clone();
                     match self.store.upsert_book(&document) {
                         Ok(id) => {
+                            self.covers.remove(&id);
+                            self.thumbs.remove(&id);
+                            self.history_dirty = true;
+                            self.stats_dirty = true;
                             if result.open_when_done {
                                 open_id = Some((document, id));
                             }
@@ -213,10 +304,6 @@ impl FolioApp {
         if let Some((document, id)) = open_id {
             self.reload_books();
             self.start_reading(document, id);
-        }
-        if self.importer.pending > 0 {
-            // Keep the spinner moving while parsing runs in the background.
-            self.time += 0.0;
         }
     }
 
@@ -284,12 +371,22 @@ impl FolioApp {
     }
 
     fn set_view(&mut self, view: View) {
+        // The reader is a full-screen mode rather than a `View`. Leave it (and
+        // persist progress) before showing a library-level screen such as
+        // Settings, otherwise the click appears to do nothing.
+        if self.reader.is_some() && view != View::Library {
+            self.back_to_library();
+        }
+        if self.view == view {
+            return;
+        }
         self.view = view;
         match view {
-            View::History => self.history_dirty = true,
-            View::Stats => self.stats_dirty = true,
-            View::Settings => self.cache_bytes = doc::cache_size(),
-            View::Library => {}
+            View::History | View::Stats | View::Library => {}
+            View::Settings => {
+                self.cache_bytes = doc::cache_size();
+                self.ensure_user_colors();
+            }
         }
     }
 
@@ -305,74 +402,127 @@ impl FolioApp {
     }
 
     fn start_reading(&mut self, document: Document, book_id: i64) {
-        if let Some(mut previous) = self.reader.take() {
-            previous.close(&self.store);
+        if let Some(mut previous) = self.reader.take()
+            && previous.close(&self.store)
+        {
+            self.history_dirty = true;
+            self.stats_dirty = true;
         }
-        let Some(book) = self.books.iter().find(|book| book.id == book_id).cloned() else {
-            self.toast("This book is no longer in the library");
-            return;
+        let (path, locator) = {
+            let Some(book) = self.books.iter().find(|book| book.id == book_id) else {
+                self.toast("This book is no longer in the library");
+                return;
+            };
+            (
+                book.path.clone(),
+                book.progress
+                    .as_ref()
+                    .map(|progress| progress.locator())
+                    .unwrap_or_default(),
+            )
         };
-        let locator = book
-            .progress
-            .as_ref()
-            .map(|progress| progress.locator())
-            .unwrap_or_default();
         let highlights = self.store.list_highlights(book_id).unwrap_or_default();
         let bookmarks = self.store.list_bookmarks(book_id).unwrap_or_default();
-        let mut colors = self.store.recent_colors().unwrap_or_default();
-        if colors.is_empty() {
-            colors = self.settings.recent_colors.clone();
-        }
+        let colors = self
+            .store
+            .recent_colors(self.settings.color_history_limit())
+            .unwrap_or_default();
         let total_seconds = self.store.total_read_seconds(book_id).unwrap_or(0);
         let _ = self.store.mark_opened(book_id);
 
-        self.settings.last_book = Some(book.path.clone());
+        self.settings.last_book = Some(path);
         self.applied = self.settings.clone();
         self.settings.save();
-        let mut reader = Reader::new(
+        let reader = Reader::new(
             document,
             book_id,
             locator,
             highlights,
             bookmarks,
             colors,
+            self.settings.color_history_limit(),
             total_seconds,
         );
-        reader.page = 0;
         self.reader = Some(reader);
         self.sidebar_tab = SidebarTab::Contents;
         self.settings.sidebar_open = true;
         self.note_target = None;
+        self.ensure_user_colors();
     }
 
+    /// Start parsing a book on a background thread. The UI keeps painting and
+    /// shows a spinner until [`Self::poll_open`] receives the result.
     fn open_book(&mut self, book_id: i64) {
-        let Some(book) = self.books.iter().find(|book| book.id == book_id).cloned() else {
+        if self
+            .open_job
+            .as_ref()
+            .is_some_and(|job| job.book_id == book_id)
+        {
+            return;
+        }
+        let Some(book) = self.books.iter().find(|book| book.id == book_id) else {
             return;
         };
-        match doc::load_document(&book.path) {
-            Ok(document) => {
+        let path = book.path.clone();
+        let title = book.title.clone();
+        let (sender, receiver) = channel();
+        std::thread::Builder::new()
+            .name("folio-open".into())
+            .spawn(move || {
+                let result = doc::load_document(&path).map_err(|error| error.to_string());
+                let _ = sender.send(result);
+            })
+            .ok();
+        self.open_job = Some(OpenJob {
+            book_id,
+            title,
+            receiver,
+        });
+    }
+
+    fn poll_open(&mut self) {
+        let Some(job) = self.open_job.take() else {
+            return;
+        };
+        match job.receiver.try_recv() {
+            Ok(Ok(document)) => {
                 let id = match self.store.upsert_book(&document) {
                     Ok(id) => id,
                     Err(error) => {
                         self.toast(format!("Could not update the library: {error}"));
-                        book_id
+                        job.book_id
                     }
                 };
+                self.covers.remove(&id);
+                self.thumbs.remove(&id);
+                self.history_dirty = true;
+                self.stats_dirty = true;
                 self.reload_books();
                 self.start_reading(document, id);
             }
-            Err(error) => self.toast(format!("Could not open {}: {error}", book.title)),
+            Ok(Err(error)) => {
+                self.toast(format!("Could not open {}: {error}", job.title));
+            }
+            Err(TryRecvError::Empty) => {
+                self.open_job = Some(job);
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.toast(format!("Could not open {}", job.title));
+            }
         }
     }
 
     fn back_to_library(&mut self) {
+        let mut session_changed = false;
         if let Some(mut reader) = self.reader.take() {
-            reader.close(&self.store);
+            session_changed = reader.close(&self.store);
         }
         self.reload_books();
         self.view = View::Library;
-        self.history_dirty = true;
-        self.stats_dirty = true;
+        if session_changed {
+            self.history_dirty = true;
+            self.stats_dirty = true;
+        }
         self.note_target = None;
     }
 
@@ -395,25 +545,6 @@ impl FolioApp {
         });
     }
 
-    fn ensure_covers(&mut self, ctx: &egui::Context) {
-        for book in &self.books {
-            if self.covers.contains_key(&book.id) {
-                continue;
-            }
-            let texture = book.cover.as_ref().and_then(|bytes| {
-                let image = image::load_from_memory(bytes).ok()?.into_rgba8();
-                let size = [image.width() as usize, image.height() as usize];
-                let color_image = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
-                Some(ctx.load_texture(
-                    format!("folio-cover-{}", book.id),
-                    color_image,
-                    TextureOptions::LINEAR,
-                ))
-            });
-            self.covers.insert(book.id, texture);
-        }
-    }
-
     // ---------------------------------------------------------------- UI shell
 
     fn show_top_bar(&mut self, ui: &mut egui::Ui, palette: Palette) {
@@ -421,13 +552,7 @@ impl FolioApp {
             .fill(palette.bg)
             .inner_margin(Margin::symmetric(22, 12));
         egui::Panel::top("folio-top").frame(frame).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if self.reader.is_some() {
-                    self.reading_top_bar(ui, palette);
-                } else {
-                    self.library_top_bar(ui, palette);
-                }
-            });
+            ui.horizontal(|ui| self.library_top_bar(ui, palette));
         });
     }
 
@@ -459,6 +584,10 @@ impl FolioApp {
                     self.importer.submit(paths, true);
                 }
             }
+            if self.open_job.is_some() {
+                ui.spinner();
+                ui.label(RichText::new("Opening…").size(12.0).color(palette.muted));
+            }
             if self.importer.pending > 0 {
                 ui.spinner();
                 ui.label(
@@ -476,61 +605,157 @@ impl FolioApp {
         });
     }
 
-    fn reading_top_bar(&mut self, ui: &mut egui::Ui, palette: Palette) {
-        if ui
-            .button(RichText::new("‹  Library").size(13.0))
-            .on_hover_text("Back to library (saves your position)")
-            .clicked()
-        {
-            self.back_to_library();
-            return;
-        }
+    /// A thin, quiet strip above the text: back, book/chapter, position and a
+    /// small menu. It deliberately avoids a full toolbar so the page stays calm.
+    fn reader_top_bar(&mut self, ui: &mut egui::Ui, palette: Palette) {
         let Some(reader) = &self.reader else {
             return;
         };
-        let title = truncate(&reader.doc.title, 42);
-        let author = truncate(&reader.doc.author, 34);
-        ui.add_space(6.0);
-        ui.vertical(|ui| {
-            ui.label(RichText::new(title).size(14.5).strong());
-            ui.label(RichText::new(author).size(11.5).color(palette.muted));
-        });
+        let title = truncate(&reader.doc.title, 46);
+        let chapter = truncate(reader.chapter_title(reader.chapter), 44);
+        let page = reader.current_page();
+        let total = reader.total_pages();
+        let percent = reader.progress();
+        let mode = self.settings.reading_mode;
+        let sidebar = self.settings.sidebar_open;
 
-        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Settings").clicked() {
-                self.set_view(View::Settings);
-            }
-            if ui.button("Bookmark").clicked() {
-                self.open_bookmark_draft();
-            }
-            if ui.button("Search").clicked()
-                && let Some(reader) = &mut self.reader
-            {
-                reader.search.open = true;
-                reader.search.focus = true;
-            }
-            let sidebar = self.settings.sidebar_open;
-            if ui
-                .selectable_label(sidebar, "Contents")
-                .on_hover_text("Toggle the table of contents")
-                .clicked()
-            {
-                self.settings.sidebar_open = !sidebar;
-            }
-            ui.add_space(8.0);
-            if ui.small_button("A+").clicked() {
-                self.settings.font_size = (self.settings.font_size + 1.0).min(36.0);
-            }
-            if ui.small_button("A−").clicked() {
-                self.settings.font_size = (self.settings.font_size - 1.0).max(12.0);
-            }
-            if self.importer.pending > 0 {
-                ui.spinner();
-            }
-        });
+        let mut back = false;
+        let mut search = false;
+        let mut bookmark = false;
+        let mut settings = false;
+        let mut toggle_sidebar = false;
+        let mut toggle_mode = false;
+        let mut toggle_columns = false;
+        let mut font_delta = 0.0;
+
+        egui::Panel::top("folio-reader-top")
+            .frame(
+                Frame::new()
+                    .fill(palette.bg)
+                    .inner_margin(Margin::symmetric(16, 5)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("‹").size(18.0).color(palette.muted))
+                                .frame(false),
+                        )
+                        .on_hover_text("Back to library (saves your position)")
+                        .clicked()
+                    {
+                        back = true;
+                    }
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(&title).size(11.5).color(palette.faint));
+                    if !chapter.is_empty() {
+                        ui.label(RichText::new("·").size(11.0).color(palette.faint));
+                        ui.label(RichText::new(&chapter).size(11.5).color(palette.muted));
+                    }
+
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.menu_button(RichText::new("⋯").size(17.0).color(palette.faint), |ui| {
+                            if ui
+                                .button(if sidebar {
+                                    "Hide contents"
+                                } else {
+                                    "Show contents"
+                                })
+                                .clicked()
+                            {
+                                toggle_sidebar = true;
+                                ui.close();
+                            }
+                            if ui.button("Search").clicked() {
+                                search = true;
+                                ui.close();
+                            }
+                            if ui.button("Bookmark").clicked() {
+                                bookmark = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(match mode {
+                                    ReadingMode::Paged => "Scroll mode",
+                                    ReadingMode::Scroll => "Paged mode",
+                                })
+                                .clicked()
+                            {
+                                toggle_mode = true;
+                                ui.close();
+                            }
+                            if ui
+                                .button(match self.settings.columns {
+                                    Columns::Double => "Paged: one page",
+                                    Columns::Single => "Paged: two pages",
+                                })
+                                .clicked()
+                            {
+                                toggle_columns = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                if ui.button("A−").clicked() {
+                                    font_delta = -1.0;
+                                }
+                                if ui.button("A+").clicked() {
+                                    font_delta = 1.0;
+                                }
+                            });
+                            ui.separator();
+                            if ui.button("Settings").clicked() {
+                                settings = true;
+                                ui.close();
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("{page} / {total}  ·  {:.0}%", percent * 100.0))
+                                .size(10.5)
+                                .color(palette.faint),
+                        );
+                    });
+                });
+            });
+
+        if back {
+            self.back_to_library();
+            return;
+        }
+        if toggle_sidebar {
+            self.settings.sidebar_open = !sidebar;
+        }
+        if toggle_mode {
+            self.settings.reading_mode = match mode {
+                ReadingMode::Paged => ReadingMode::Scroll,
+                ReadingMode::Scroll => ReadingMode::Paged,
+            };
+        }
+        if toggle_columns {
+            self.settings.columns = match self.settings.columns {
+                Columns::Double => Columns::Single,
+                Columns::Single => Columns::Double,
+            };
+        }
+        if font_delta != 0.0 {
+            self.settings.font_size = (self.settings.font_size + font_delta).clamp(12.0, 36.0);
+        }
+        if search && let Some(reader) = &mut self.reader {
+            reader.search.open = true;
+            reader.search.focus = true;
+        }
+        if bookmark {
+            self.open_bookmark_draft();
+        }
+        if settings {
+            self.set_view(View::Settings);
+        }
     }
 
     fn show_reader(&mut self, ui: &mut egui::Ui, palette: Palette) {
+        self.reader_top_bar(ui, palette);
         if self.settings.sidebar_open {
             egui::Panel::left("folio-reader-side")
                 .default_size(286.0)
@@ -543,7 +768,7 @@ impl FolioApp {
                 .show(ui, |ui| self.reader_sidebar(ui, palette));
         }
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(palette.bg).inner_margin(Margin::same(8)))
+            .frame(Frame::new().fill(palette.bg).inner_margin(Margin::ZERO))
             .show(ui, |ui| {
                 if let Some(reader) = &mut self.reader {
                     reader.show(ui, &self.settings, &self.families, &palette, &self.store);
@@ -869,7 +1094,6 @@ impl FolioApp {
     // ------------------------------------------------------------------ views
 
     fn show_library(&mut self, ui: &mut egui::Ui, palette: Palette) {
-        self.ensure_covers(ui.ctx());
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -932,27 +1156,40 @@ impl FolioApp {
                         if self.books.is_empty() {
                             self.library_empty_state(ui, palette);
                         } else {
-                            if let Some(book) = self.continue_reading() {
-                                self.continue_card(ui, &book, palette);
+                            if let Some(index) = self.continue_reading() {
+                                let open = self.continue_card(ui, &self.books[index], palette);
                                 ui.add_space(18.0);
+                                if let Some(id) = open {
+                                    self.open_book(id);
+                                }
                             }
                             let filter = self.library_search.to_lowercase();
                             let card_width = 178.0;
-                            let books: Vec<BookRecord> = self
+                            let books: Vec<usize> = self
                                 .books
                                 .iter()
-                                .filter(|book| {
+                                .enumerate()
+                                .filter(|(_, book)| {
                                     filter.is_empty()
                                         || book.title.to_lowercase().contains(&filter)
                                         || book.author.to_lowercase().contains(&filter)
                                 })
-                                .cloned()
+                                .map(|(index, _)| index)
                                 .collect();
                             let mut open = None;
                             let mut remove = None;
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(18.0, 22.0);
-                                for book in &books {
+                                for index in &books {
+                                    let book_id = self.books[*index].id;
+                                    let estimated_card = Rect::from_min_size(
+                                        ui.cursor().min,
+                                        Vec2::new(card_width, card_width * 1.9),
+                                    );
+                                    if ui.is_rect_visible(estimated_card) {
+                                        self.ensure_cover(ui.ctx(), book_id);
+                                    }
+                                    let book = &self.books[*index];
                                     let cover =
                                         self.covers.get(&book.id).and_then(|cover| cover.as_ref());
                                     match book_card(ui, book, cover, &palette, card_width) {
@@ -983,23 +1220,26 @@ impl FolioApp {
             });
     }
 
-    fn continue_reading(&self) -> Option<BookRecord> {
-        let path = self.settings.last_book.as_ref()?;
-        self.books
-            .iter()
-            .find(|book| &book.path == path)
-            .cloned()
+    /// Index of the book to feature in the "Continue reading" card. Returning
+    /// an index instead of a cloned [`BookRecord`] keeps this off the per-frame
+    /// allocation path.
+    fn continue_reading(&self) -> Option<usize> {
+        self.settings
+            .last_book
+            .as_ref()
+            .and_then(|path| self.books.iter().position(|book| &book.path == path))
             .or_else(|| {
                 self.books
                     .iter()
-                    .filter(|book| book.progress.is_some())
-                    .max_by_key(|book| book.last_activity())
-                    .cloned()
+                    .enumerate()
+                    .filter(|(_, book)| book.progress.is_some())
+                    .max_by_key(|(_, book)| book.last_activity())
+                    .map(|(index, _)| index)
             })
     }
 
-    fn continue_card(&mut self, ui: &mut egui::Ui, book: &BookRecord, palette: Palette) {
-        let mut open = false;
+    fn continue_card(&self, ui: &mut egui::Ui, book: &BookRecord, palette: Palette) -> Option<i64> {
+        let mut open = None;
         Frame::new()
             .fill(mix(palette.surface, palette.accent, 0.08))
             .stroke(Stroke::new(1.0, palette.border))
@@ -1031,14 +1271,12 @@ impl FolioApp {
                     });
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Continue").clicked() {
-                            open = true;
+                            open = Some(book.id);
                         }
                     });
                 });
             });
-        if open {
-            self.open_book(book.id);
-        }
+        open
     }
 
     fn library_empty_state(&mut self, ui: &mut egui::Ui, palette: Palette) {
@@ -1075,9 +1313,9 @@ impl FolioApp {
     }
 
     fn show_history(&mut self, ui: &mut egui::Ui, palette: Palette) {
-        self.history_dirty = true;
         self.ensure_view_data();
-        let entries = self.history.clone();
+        let entries = std::mem::take(&mut self.history);
+        let mut open = None;
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -1109,7 +1347,6 @@ impl FolioApp {
                 });
                 ui.add_space(12.0);
                 let filter = self.history_search.to_lowercase();
-                let mut open = None;
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1138,6 +1375,17 @@ impl FolioApp {
                             {
                                 continue;
                             }
+                            let estimated_row = Rect::from_min_size(
+                                ui.cursor().min,
+                                Vec2::new(ui.available_width(), 84.0),
+                            );
+                            if ui.is_rect_visible(estimated_row) {
+                                self.ensure_thumb(ui.ctx(), entry.book_id);
+                            }
+                            let thumb = self
+                                .thumbs
+                                .get(&entry.book_id)
+                                .and_then(|thumb| thumb.as_ref());
                             if entry.day != current_day {
                                 current_day = entry.day.clone();
                                 ui.add_space(10.0);
@@ -1155,12 +1403,7 @@ impl FolioApp {
                                 .inner_margin(12)
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        cover_thumb(
-                                            ui,
-                                            entry.cover.as_deref(),
-                                            &entry.title,
-                                            palette,
-                                        );
+                                        cover_thumb(ui, thumb, &entry.title, palette);
                                         ui.add_space(6.0);
                                         ui.vertical(|ui| {
                                             if ui
@@ -1202,16 +1445,16 @@ impl FolioApp {
                             ui.add_space(6.0);
                         }
                     });
-                if let Some(id) = open {
-                    self.open_book(id);
-                }
             });
+        self.history = entries;
+        if let Some(id) = open {
+            self.open_book(id);
+        }
     }
 
     fn show_stats(&mut self, ui: &mut egui::Ui, palette: Palette) {
-        self.stats_dirty = true;
         self.ensure_view_data();
-        let stats = self.stats.clone();
+        let stats = std::mem::take(&mut self.stats);
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -1368,6 +1611,7 @@ impl FolioApp {
                             });
                     });
             });
+        self.stats = stats;
     }
 
     fn show_settings(&mut self, ui: &mut egui::Ui, palette: Palette) {
@@ -1462,7 +1706,47 @@ impl FolioApp {
                         });
 
                         ui.add_space(12.0);
-                        section(ui, "Typography", palette, |ui| {
+                        self.show_color_settings(ui, palette);
+
+                        ui.add_space(12.0);
+                        section(ui, "Reading", palette, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Mode");
+                                for mode in ReadingMode::ALL {
+                                    if ui
+                                        .selectable_label(
+                                            self.settings.reading_mode == mode,
+                                            mode.label(),
+                                        )
+                                        .on_hover_text(mode.hint())
+                                        .clicked()
+                                    {
+                                        self.settings.reading_mode = mode;
+                                    }
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Pages");
+                                for columns in Columns::ALL {
+                                    if ui
+                                        .selectable_label(
+                                            self.settings.columns == columns,
+                                            columns.label(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.settings.columns = columns;
+                                    }
+                                }
+                                ui.label(
+                                    RichText::new(
+                                        "Applies to Paged mode (two pages need a wide window)",
+                                    )
+                                    .size(10.5)
+                                    .color(palette.faint),
+                                );
+                            });
+                            ui.add_space(8.0);
                             ui.horizontal(|ui| {
                                 ui.label("Typeface");
                                 egui::ComboBox::from_id_salt("font-choice")
@@ -1503,8 +1787,8 @@ impl FolioApp {
                                     .fixed_decimals(2),
                             );
                             ui.add(
-                                egui::Slider::new(&mut self.settings.page_width, 420.0..=980.0)
-                                    .text("Page width")
+                                egui::Slider::new(&mut self.settings.page_width, 420.0..=1000.0)
+                                    .text("Scroll text width")
                                     .suffix(" pt"),
                             );
                             ui.add(
@@ -1512,7 +1796,15 @@ impl FolioApp {
                                     .text("Page margins")
                                     .suffix(" pt"),
                             );
-                            ui.checkbox(&mut self.settings.animate_pages, "Animate page turns");
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut self.settings.page_preview,
+                                "Preview the next line at the bottom of a page",
+                            )
+                            .on_hover_text(
+                                "In Paged mode, let a sliver of the next page's first line \
+                                 show below the last full line. Turn off for clean pages.",
+                            );
                             ui.add_space(8.0);
                             Frame::new()
                                 .fill(palette.bg)
@@ -1615,6 +1907,153 @@ impl FolioApp {
         if font_changed {
             let ctx = ui.ctx().clone();
             self.families = fonts::install(&ctx, self.settings.font);
+        }
+    }
+
+    fn show_color_settings(&mut self, ui: &mut egui::Ui, palette: Palette) {
+        let mut save_color = false;
+        let mut selected_history_color = None;
+        section(ui, "Highlight colors", palette, |ui| {
+            ui.label(
+                RichText::new(
+                    "Permanent base colors and your own recent colors are kept separate.",
+                )
+                .size(11.5)
+                .color(palette.muted),
+            );
+            ui.add_space(6.0);
+
+            ui.label(
+                RichText::new("Base colors · always available")
+                    .size(11.0)
+                    .strong()
+                    .color(palette.faint),
+            );
+            ui.horizontal_wrapped(|ui| {
+                for color in theme::default_colors() {
+                    if color_chip(ui, &color, palette) {
+                        self.custom_hex = color.clone();
+                        if let Some(rgb) = hex_to_color(&color) {
+                            self.custom_rgb = [rgb.r(), rgb.g(), rgb.b()];
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "Your color history · {} of {}",
+                    self.user_colors.len(),
+                    self.settings.color_history_limit()
+                ))
+                .size(11.0)
+                .strong()
+                .color(palette.faint),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("settings-user-color-history")
+                .max_height(96.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if self.user_colors.is_empty() {
+                        ui.label(
+                            RichText::new("Saved custom colors will appear here.")
+                                .size(11.0)
+                                .color(palette.muted),
+                        );
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            for color in &self.user_colors {
+                                if color_chip(ui, color, palette) {
+                                    selected_history_color = Some(color.clone());
+                                }
+                            }
+                        });
+                    }
+                });
+            if let Some(color) = selected_history_color.take() {
+                self.custom_hex = color.clone();
+                if let Some(rgb) = hex_to_color(&color) {
+                    self.custom_rgb = [rgb.r(), rgb.g(), rgb.b()];
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label("RGB / HEX");
+                if ui.color_edit_button_srgb(&mut self.custom_rgb).changed() {
+                    self.custom_hex = format!(
+                        "#{:02X}{:02X}{:02X}",
+                        self.custom_rgb[0], self.custom_rgb[1], self.custom_rgb[2]
+                    );
+                }
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.custom_hex)
+                        .desired_width(100.0)
+                        .hint_text("#RRGGBB"),
+                );
+                if response.changed()
+                    && let Some(color) = hex_to_color(&self.custom_hex)
+                {
+                    self.custom_rgb = [color.r(), color.g(), color.b()];
+                }
+                if ui.button("Save color").clicked() {
+                    save_color = true;
+                }
+                ui.add(
+                    egui::Slider::new(&mut self.settings.color_history_limit, 5..=100)
+                        .text("History limit")
+                        .fixed_decimals(0),
+                );
+            });
+
+            if let Some(color) = hex_to_color(&self.custom_hex) {
+                Frame::new()
+                    .fill(palette.bg)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(10)
+                    .inner_margin(10)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Preview in the current theme")
+                                .size(10.5)
+                                .color(palette.faint),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Ordinary reading text").color(palette.text));
+                            ui.label(
+                                RichText::new("Highlighted text")
+                                    .color(palette.text)
+                                    .background_color(mix(color, palette.surface, 0.48)),
+                            );
+                        });
+                    });
+            } else {
+                ui.label(
+                    RichText::new("Enter a valid 6-digit HEX color.")
+                        .size(10.5)
+                        .color(palette.muted),
+                );
+            }
+        });
+        if save_color {
+            if let Some(color) = hex_to_color(&self.custom_hex) {
+                let canonical = crate::util::color_to_hex(color);
+                match self
+                    .store
+                    .record_color(&canonical, self.settings.color_history_limit())
+                {
+                    Ok(()) => {
+                        self.custom_hex = canonical;
+                        self.ensure_user_colors();
+                        self.toast("Highlight color saved");
+                    }
+                    Err(error) => self.toast(format!("Could not save color: {error}")),
+                }
+            } else {
+                self.toast("Enter a valid HEX color first");
+            }
         }
     }
 
@@ -1829,10 +2268,19 @@ impl FolioApp {
                 });
             });
         if remove {
-            let _ = self.store.remove_book(id);
-            self.reload_books();
-            self.toast("Book removed");
-            self.confirm_remove = None;
+            match self.store.remove_book(id) {
+                Ok(()) => {
+                    self.history_dirty = true;
+                    self.stats_dirty = true;
+                    self.reload_books();
+                    self.toast("Book removed");
+                    self.confirm_remove = None;
+                }
+                Err(error) => {
+                    self.toast(format!("Could not remove book: {error}"));
+                    self.confirm_remove = None;
+                }
+            }
         } else if !open || !window_open {
             self.confirm_remove = None;
         }
@@ -1911,17 +2359,21 @@ impl eframe::App for FolioApp {
         let ctx = ui.ctx().clone();
         self.time = ctx.input(|input| input.time);
         self.poll_imports();
+        self.poll_open();
         self.handle_dropped_files(&ctx);
         self.apply_settings(&ctx);
         self.handle_shortcuts(&ctx);
+        if self.importer.pending > 0 || self.open_job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
 
         let palette = self.settings.palette();
         ui.painter().rect_filled(ui.max_rect(), 0, palette.bg);
 
-        self.show_top_bar(ui, palette);
         if self.reader.is_some() {
             self.show_reader(ui, palette);
         } else {
+            self.show_top_bar(ui, palette);
             match self.view {
                 View::Library => self.show_library(ui, palette),
                 View::History => self.show_history(ui, palette),
@@ -1984,6 +2436,32 @@ fn color_row(ui: &mut egui::Ui, label: &str, hex: &mut String) -> bool {
         ui.monospace(RichText::new(hex.to_uppercase()).size(11.0));
     });
     changed
+}
+
+fn color_chip(ui: &mut egui::Ui, hex: &str, palette: Palette) -> bool {
+    let fill = hex_to_color(hex).unwrap_or(palette.highlight);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(25.0), Sense::click());
+    ui.painter().circle_filled(rect.center(), 10.0, fill);
+    if response.hovered() {
+        ui.painter()
+            .circle_stroke(rect.center(), 11.5, Stroke::new(1.5, palette.accent));
+    }
+    response.on_hover_text(hex).clicked()
+}
+
+fn decode_texture(
+    ctx: &egui::Context,
+    name: String,
+    bytes: &[u8],
+    max_edge: u32,
+) -> Option<TextureHandle> {
+    let image = crate::util::decode_image_bounded(bytes, 8192, 8192, 64 * 1024 * 1024)?;
+    let image = image
+        .thumbnail(max_edge.max(1), max_edge.max(1))
+        .into_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+    Some(ctx.load_texture(name, color_image, TextureOptions::LINEAR))
 }
 
 fn metric_card(ui: &mut egui::Ui, label: &str, value: &str, detail: &str, palette: Palette) {
@@ -2140,36 +2618,21 @@ fn paint_cover(
     }
 }
 
-fn cover_thumb(ui: &mut egui::Ui, cover: Option<&[u8]>, title: &str, palette: Palette) {
+fn cover_thumb(ui: &mut egui::Ui, cover: Option<&TextureHandle>, title: &str, palette: Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(38.0, 52.0), Sense::hover());
     let painter = ui.painter();
-    if let Some(bytes) = cover
-        && let Ok(image) = image::load_from_memory(bytes)
-    {
-        let image = image.to_rgba8();
-        let size = [image.width() as usize, image.height() as usize];
-        let color_image = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
-        let texture = ui.ctx().load_texture(
-            format!(
-                "folio-thumb-{}",
-                crate::doc::cache_key(std::path::Path::new(title), 0, 0,)
-            ),
-            color_image,
-            TextureOptions::LINEAR,
+    if let Some(texture) = cover {
+        let image_size = texture.resolution_vec2();
+        let scale = (rect.width() / image_size.x)
+            .max(rect.height() / image_size.y)
+            .max(0.001);
+        painter.with_clip_rect(rect).image(
+            texture.id(),
+            Rect::from_center_size(rect.center(), image_size * scale),
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
         );
-        {
-            let image_size = texture.resolution_vec2();
-            let scale = (rect.width() / image_size.x)
-                .max(rect.height() / image_size.y)
-                .max(0.001);
-            painter.with_clip_rect(rect).image(
-                texture.id(),
-                Rect::from_center_size(rect.center(), image_size * scale),
-                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-            return;
-        }
+        return;
     }
     painter.rect_filled(rect, 6, mix(palette.surface, palette.accent, 0.25));
     painter.text(
@@ -2275,7 +2738,3 @@ fn open_folder(path: &std::path::Path) {
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
 }
-
-// Silence unused-import warnings for items kept for future features.
-#[allow(dead_code)]
-fn _keep(_: Bookmark, _: theme::SortMode) {}

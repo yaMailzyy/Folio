@@ -1,3 +1,4 @@
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -121,25 +122,44 @@ pub fn initials(title: &str) -> String {
 }
 
 pub fn hex_to_color(hex: &str) -> Option<Color32> {
-    let hex = hex.trim().trim_start_matches('#');
+    let hex = hex.trim().trim_start_matches('#').as_bytes();
     let (r, g, b) = match hex.len() {
-        6 => (
-            u8::from_str_radix(&hex[0..2], 16).ok()?,
-            u8::from_str_radix(&hex[2..4], 16).ok()?,
-            u8::from_str_radix(&hex[4..6], 16).ok()?,
-        ),
-        8 => (
-            u8::from_str_radix(&hex[0..2], 16).ok()?,
-            u8::from_str_radix(&hex[2..4], 16).ok()?,
-            u8::from_str_radix(&hex[4..6], 16).ok()?,
+        6 | 8 => (
+            parse_hex_byte(&hex[0..2])?,
+            parse_hex_byte(&hex[2..4])?,
+            parse_hex_byte(&hex[4..6])?,
         ),
         _ => return None,
     };
     Some(Color32::from_rgb(r, g, b))
 }
 
+fn parse_hex_byte(hex: &[u8]) -> Option<u8> {
+    let hex = std::str::from_utf8(hex).ok()?;
+    u8::from_str_radix(hex, 16).ok()
+}
+
 pub fn color_to_hex(color: Color32) -> String {
     format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b())
+}
+
+/// Decode a supported image format with explicit dimension and allocation
+/// limits. Covers come from user-supplied books, so avoid decompression bombs.
+pub fn decode_image_bounded(
+    bytes: &[u8],
+    max_width: u32,
+    max_height: u32,
+    max_alloc: u64,
+) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_width);
+    limits.max_image_height = Some(max_height);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+    reader.decode().ok()
 }
 
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -215,5 +235,6 @@ mod tests {
     fn colors() {
         assert_eq!(hex_to_color("#ff0000"), Some(Color32::from_rgb(255, 0, 0)));
         assert_eq!(color_to_hex(Color32::from_rgb(0, 128, 255)), "#0080FF");
+        assert_eq!(hex_to_color("界界"), None);
     }
 }

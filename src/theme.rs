@@ -14,19 +14,31 @@ pub enum ThemePreset {
     Paper,
     Daylight,
     Sepia,
+    Mist,
+    Sand,
     Graphite,
+    Slate,
     Midnight,
+    Solarized,
+    Forest,
+    Cocoa,
     Amoled,
     Custom,
 }
 
 impl ThemePreset {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 13] = [
         Self::Paper,
         Self::Daylight,
         Self::Sepia,
+        Self::Mist,
+        Self::Sand,
         Self::Graphite,
+        Self::Slate,
         Self::Midnight,
+        Self::Solarized,
+        Self::Forest,
+        Self::Cocoa,
         Self::Amoled,
         Self::Custom,
     ];
@@ -36,8 +48,14 @@ impl ThemePreset {
             Self::Paper => "Paper",
             Self::Daylight => "Daylight",
             Self::Sepia => "Sepia",
+            Self::Mist => "Mist",
+            Self::Sand => "Sand",
             Self::Graphite => "Graphite",
+            Self::Slate => "Slate",
             Self::Midnight => "Midnight",
+            Self::Solarized => "Solarized",
+            Self::Forest => "Forest",
+            Self::Cocoa => "Cocoa",
             Self::Amoled => "AMOLED",
             Self::Custom => "Custom",
         }
@@ -80,13 +98,37 @@ impl Palette {
                 "#F3E6CD", "#FAF0DB", "#E9DABE", "#433422", "#7B6A52", "#996A2E", "#DECDAE",
                 "#F1CF85",
             ),
+            ThemePreset::Mist => (
+                "#EDF1F4", "#F8FAFC", "#E2E8EE", "#232A31", "#6A7480", "#3D6F9E", "#D3DCE5",
+                "#CDE2F2",
+            ),
+            ThemePreset::Sand => (
+                "#EFE6D7", "#F8F1E4", "#E4D8C4", "#3A3228", "#7F7364", "#A06A3C", "#D8CCB7",
+                "#EFD8A4",
+            ),
             ThemePreset::Graphite => (
                 "#232529", "#2B2E33", "#34383E", "#E8E6E1", "#A1A5AB", "#C2A878", "#3D4148",
                 "#5A4E2E",
             ),
+            ThemePreset::Slate => (
+                "#191D22", "#21262D", "#2A3038", "#E7E4DE", "#9BA1A8", "#8FB6D9", "#333A43",
+                "#3B4B5D",
+            ),
             ThemePreset::Midnight => (
                 "#121722", "#19202D", "#202838", "#DCE3EF", "#94A0B5", "#7EA6E0", "#283349",
                 "#34496B",
+            ),
+            ThemePreset::Solarized => (
+                "#002B36", "#073642", "#0B4351", "#CFD6CF", "#93A1A1", "#6FB3C8", "#0F4C5C",
+                "#2F4F45",
+            ),
+            ThemePreset::Forest => (
+                "#101A14", "#16231B", "#1E2D23", "#DFE7DD", "#95A596", "#8DBE8A", "#26382C",
+                "#334A31",
+            ),
+            ThemePreset::Cocoa => (
+                "#1E1916", "#27211D", "#322A25", "#EEE5D9", "#B1A191", "#D9A566", "#3A3029",
+                "#4C3B29",
             ),
             ThemePreset::Amoled => (
                 "#000000", "#0B0B0C", "#161617", "#EDEDED", "#9A9A9A", "#A3E06B", "#232325",
@@ -263,6 +305,51 @@ impl SortMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadingMode {
+    /// Text is split into fixed pages; no scrolling.
+    #[default]
+    Paged,
+    /// One chapter at a time in a smooth vertical scroll.
+    Scroll,
+}
+
+impl ReadingMode {
+    pub const ALL: [Self; 2] = [Self::Paged, Self::Scroll];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Paged => "Paged",
+            Self::Scroll => "Scroll",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Paged => "Pages turn without scrolling, like a paper book",
+            Self::Scroll => "Scroll down the chapter, then continue to the next",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Columns {
+    Single,
+    #[default]
+    Double,
+}
+
+impl Columns {
+    pub const ALL: [Self; 2] = [Self::Single, Self::Double];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Single => "One page",
+            Self::Double => "Two pages",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -271,13 +358,20 @@ pub struct Settings {
     pub font_size: f32,
     pub line_spacing: f32,
     pub font: FontChoice,
+    /// Paged spreads or a continuous chapter scroll.
+    pub reading_mode: ReadingMode,
+    /// One or two text columns in the paged view.
+    pub columns: Columns,
     pub page_width: f32,
     pub page_padding: f32,
-    pub animate_pages: bool,
+    /// In Paged mode, let the top of the next line peek below the last full
+    /// line. Off by default so pages look like clean paper.
+    pub page_preview: bool,
     pub sort: SortMode,
     pub sidebar_open: bool,
     pub last_book: Option<PathBuf>,
-    pub recent_colors: Vec<String>,
+    /// How many custom highlight colours to keep in the persisted history.
+    pub color_history_limit: usize,
 }
 
 impl Default for Settings {
@@ -288,13 +382,15 @@ impl Default for Settings {
             font_size: 19.0,
             line_spacing: 1.6,
             font: FontChoice::Georgia,
-            page_width: 720.0,
+            reading_mode: ReadingMode::Paged,
+            columns: Columns::Double,
+            page_width: 760.0,
             page_padding: 44.0,
-            animate_pages: true,
+            page_preview: false,
             sort: SortMode::RecentlyRead,
-            sidebar_open: true,
+            sidebar_open: false,
             last_book: None,
-            recent_colors: default_colors(),
+            color_history_limit: 20,
         }
     }
 }
@@ -319,7 +415,9 @@ impl Settings {
         let Ok(text) = std::fs::read_to_string(Self::path()) else {
             return Self::default();
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        let mut settings: Self = serde_json::from_str(&text).unwrap_or_default();
+        settings.color_history_limit = settings.color_history_limit();
+        settings
     }
 
     pub fn save(&self) {
@@ -338,6 +436,20 @@ impl Settings {
 
     pub fn body_size(&self) -> f32 {
         self.font_size.clamp(12.0, 40.0)
+    }
+
+    pub fn color_history_limit(&self) -> usize {
+        self.color_history_limit.clamp(5, 100)
+    }
+
+    /// Number of text columns for the paged view at the given usable width.
+    /// Two pages need enough room to stay readable, so narrow windows fall
+    /// back to one column even when the user prefers a spread.
+    pub fn reader_columns(&self, width: f32) -> usize {
+        match self.columns {
+            Columns::Double if width >= 900.0 => 2,
+            _ => 1,
+        }
     }
 
     pub fn apply(&self, ctx: &egui::Context, _families: &Families) {
@@ -419,4 +531,64 @@ pub fn visuals(palette: &Palette) -> egui::Visuals {
     visuals.widgets.open.bg_fill = palette.surface_alt;
     visuals.widgets.open.fg_stroke = Stroke::new(1.0, palette.text);
     visuals
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_a_double_page_spread() {
+        let settings = Settings::default();
+        assert_eq!(settings.reading_mode, ReadingMode::Paged);
+        assert_eq!(settings.columns, Columns::Double);
+        assert_eq!(settings.reader_columns(1_400.0), 2);
+        assert_eq!(settings.reader_columns(900.0), 2);
+        assert_eq!(settings.reader_columns(899.0), 1);
+        assert_eq!(settings.reader_columns(720.0), 1);
+
+        let mut single = settings.clone();
+        single.columns = Columns::Single;
+        assert_eq!(single.reader_columns(1_400.0), 1);
+    }
+
+    #[test]
+    fn older_settings_files_get_reading_defaults() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.reading_mode, ReadingMode::Paged);
+        assert_eq!(settings.columns, Columns::Double);
+        assert!(!settings.page_preview);
+        assert!(!settings.sidebar_open);
+    }
+
+    #[test]
+    fn every_theme_has_a_readable_contrast_ratio() {
+        fn luminance(color: Color32) -> f32 {
+            fn channel(value: u8) -> f32 {
+                let value = value as f32 / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            }
+            let [r, g, b, _] = color.to_array();
+            0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+        }
+
+        for preset in ThemePreset::ALL {
+            if preset == ThemePreset::Custom {
+                continue;
+            }
+            let palette = Palette::preset(preset);
+            let light = luminance(palette.bg).max(luminance(palette.text));
+            let dark = luminance(palette.bg).min(luminance(palette.text));
+            let ratio = (light + 0.05) / (dark + 0.05);
+            assert!(
+                ratio >= 4.5,
+                "{} has too little contrast ({ratio:.2})",
+                preset.label()
+            );
+        }
+    }
 }

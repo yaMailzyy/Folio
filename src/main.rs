@@ -4,6 +4,13 @@
 //! [`folio::model::Document`], the store persists reading state in SQLite and
 //! the egui views render everything on top of wgpu.
 
+// Release builds are GUI applications: do not attach a console window on
+// Windows. Debug builds keep the console so logs stay visible while developing.
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
+
 use std::path::PathBuf;
 
 use eframe::Renderer;
@@ -11,7 +18,9 @@ use eframe::egui;
 use folio::app::FolioApp;
 
 fn main() -> eframe::Result {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // Only warnings and errors by default; `RUST_LOG` still overrides this for
+    // debugging a release build.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
     let initial: Vec<PathBuf> = std::env::args_os()
         .skip(1)

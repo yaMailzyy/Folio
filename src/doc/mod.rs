@@ -9,7 +9,7 @@ pub mod pdf;
 pub mod txt;
 
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -17,7 +17,13 @@ use anyhow::{Context, Result};
 
 use crate::model::{Document, Format};
 
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 5;
+const MAX_SOURCE_FILE_SIZE: u64 = 512 * 1024 * 1024;
+
+/// Upper bound for a single decompressed archive entry. Books are text, and
+/// covers are normalized later; refusing gigantic entries protects the reader
+/// from a malicious or broken archive (zip-bomb).
+pub const MAX_DECOMPRESSED_ENTRY: u64 = 64 * 1024 * 1024;
 
 /// Load a document from disk, transparently using the parsed cache when the
 /// source file has not changed.
@@ -25,11 +31,18 @@ pub fn load_document(path: &Path) -> Result<Document> {
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let meta = fs::metadata(&path).with_context(|| format!("Could not read {}", path.display()))?;
     let size = meta.len();
+    anyhow::ensure!(
+        size <= MAX_SOURCE_FILE_SIZE,
+        "File is too large to import (maximum {})",
+        crate::util::format_bytes(MAX_SOURCE_FILE_SIZE)
+    );
+    // Nanosecond precision avoids reusing a cache entry when a file is edited
+    // twice within the same second (common for scripts and sync clients).
     let mtime = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
         .unwrap_or(0);
     let cache_key = cache_key(&path, size, mtime);
 
@@ -71,6 +84,7 @@ pub fn load_document(path: &Path) -> Result<Document> {
     }
     doc.chapters
         .retain(|c| !c.blocks.is_empty() || !c.title.is_empty());
+    doc.invalidate_char_count_cache();
 
     // A cover can be large; keep a single well-sized PNG for the library.
     doc.cover = doc.cover.take().and_then(|bytes| normalize_cover(&bytes));
@@ -140,7 +154,7 @@ pub fn cache_size() -> u64 {
 }
 
 pub fn normalize_cover(bytes: &[u8]) -> Option<Vec<u8>> {
-    let image = image::load_from_memory(bytes).ok()?;
+    let image = crate::util::decode_image_bounded(bytes, 8192, 8192, 128 * 1024 * 1024)?;
     let image = image.thumbnail(640, 960);
     let mut out = Cursor::new(Vec::new());
     image.write_to(&mut out, image::ImageFormat::Png).ok()?;
@@ -167,17 +181,22 @@ pub fn decode_text(bytes: &[u8]) -> String {
     text.replace('\r', "")
 }
 
-pub fn read_zip_text(zip: &mut zip::ZipArchive<Cursor<Vec<u8>>>, name: &str) -> Option<String> {
-    let mut file = zip.by_name(name).ok()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
+pub fn read_zip_text<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Option<String> {
+    let bytes = read_zip_bytes(zip, name)?;
     Some(decode_text(&bytes))
 }
 
-pub fn read_zip_bytes(zip: &mut zip::ZipArchive<Cursor<Vec<u8>>>, name: &str) -> Option<Vec<u8>> {
+pub fn read_zip_bytes<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Option<Vec<u8>> {
     let mut file = zip.by_name(name).ok()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
+    if file.size() > MAX_DECOMPRESSED_ENTRY {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(file.size().min(1024 * 1024) as usize);
+    let mut limited = (&mut file).take(MAX_DECOMPRESSED_ENTRY + 1);
+    limited.read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_DECOMPRESSED_ENTRY {
+        return None;
+    }
     Some(bytes)
 }
 
@@ -211,8 +230,9 @@ fn percent_decode(value: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &value[i + 1..i + 3];
-            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            let decoded = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            if let Some(byte) = decoded {
                 out.push(byte);
                 i += 3;
                 continue;
@@ -237,4 +257,15 @@ pub fn write_cover_file(name: &str, bytes: &[u8]) -> Option<PathBuf> {
     let mut file = fs::File::create(&path).ok()?;
     file.write_all(bytes).ok()?;
     Some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_handles_non_ascii_without_panicking() {
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("%界"), "%界");
+    }
 }

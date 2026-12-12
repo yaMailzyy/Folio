@@ -3,7 +3,7 @@
 //! is converted to styled blocks by the shared HTML walker.
 
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -13,10 +13,11 @@ use scraper::{Html, Selector};
 use zip::ZipArchive;
 
 use crate::doc::html::blocks_from_html;
-use crate::doc::{dir_of, read_zip_bytes, read_zip_text, resolve_zip_path};
+use crate::doc::{MAX_DECOMPRESSED_ENTRY, dir_of, read_zip_bytes, read_zip_text, resolve_zip_path};
 use crate::model::{Block, BlockKind, Chapter, Document, Format};
 
-type Archive = ZipArchive<Cursor<Vec<u8>>>;
+const MAX_ARCHIVE_ENTRIES: usize = 20_000;
+const MAX_ARCHIVE_UNCOMPRESSED: u64 = 512 * 1024 * 1024;
 
 #[derive(Default)]
 struct ManifestItem {
@@ -83,8 +84,28 @@ impl Package {
 }
 
 pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
-    let mut zip =
-        ZipArchive::new(Cursor::new(bytes.to_vec())).context("This EPUB archive is corrupt")?;
+    let mut zip = ZipArchive::new(Cursor::new(bytes)).context("This EPUB archive is corrupt")?;
+    anyhow::ensure!(
+        zip.len() <= MAX_ARCHIVE_ENTRIES,
+        "EPUB contains too many archive entries"
+    );
+    let mut uncompressed_total = 0u64;
+    for index in 0..zip.len() {
+        let entry = zip
+            .by_index(index)
+            .context("Could not inspect EPUB archive entry")?;
+        anyhow::ensure!(
+            entry.size() <= MAX_DECOMPRESSED_ENTRY,
+            "EPUB entry is too large to safely decompress"
+        );
+        uncompressed_total = uncompressed_total
+            .checked_add(entry.size())
+            .context("EPUB uncompressed size overflow")?;
+        anyhow::ensure!(
+            uncompressed_total <= MAX_ARCHIVE_UNCOMPRESSED,
+            "EPUB expands beyond the safe 512 MiB limit"
+        );
+    }
 
     let container = read_text(&mut zip, "META-INF/container.xml")
         .context("EPUB is missing META-INF/container.xml")?;
@@ -100,10 +121,13 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
         language: package.language.clone(),
         chapters: Vec::new(),
         cover: None,
+        images: Default::default(),
+        notes: Default::default(),
         source_path: path.to_path_buf(),
         source_size: bytes.len() as u64,
         source_mtime: 0,
         cache_key: String::new(),
+        char_count_cache: Default::default(),
     };
 
     let titles = load_titles(&mut zip, &package, &base);
@@ -171,7 +195,7 @@ fn normalize_key(path: &str) -> String {
     path.replace('\\', "/").to_lowercase()
 }
 
-fn read_text(zip: &mut Archive, name: &str) -> Option<String> {
+fn read_text<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) -> Option<String> {
     if let Some(text) = read_zip_text(zip, name) {
         return Some(text);
     }
@@ -179,7 +203,7 @@ fn read_text(zip: &mut Archive, name: &str) -> Option<String> {
     read_zip_text(zip, &actual)
 }
 
-fn read_bytes(zip: &mut Archive, name: &str) -> Option<Vec<u8>> {
+fn read_bytes<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) -> Option<Vec<u8>> {
     if let Some(bytes) = read_zip_bytes(zip, name) {
         return Some(bytes);
     }
@@ -187,7 +211,7 @@ fn read_bytes(zip: &mut Archive, name: &str) -> Option<Vec<u8>> {
     read_zip_bytes(zip, &actual)
 }
 
-fn find_name(zip: &Archive, name: &str) -> Option<String> {
+fn find_name<R: Read + Seek>(zip: &ZipArchive<R>, name: &str) -> Option<String> {
     let wanted = name.replace('\\', "/");
     zip.file_names()
         .flatten()
@@ -332,7 +356,11 @@ fn manifest_item(element: &BytesStart<'_>) -> ManifestItem {
     }
 }
 
-fn load_titles(zip: &mut Archive, package: &Package, base: &str) -> HashMap<String, String> {
+fn load_titles<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    package: &Package,
+    base: &str,
+) -> HashMap<String, String> {
     let mut titles = HashMap::new();
 
     if let Some(nav) = package.manifest.iter().find(|item| item.is_nav()) {

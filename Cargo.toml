@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.90"
 description = "A fast, minimal e-book reader built with Rust and wgpu"
 license = "MIT"
-repository = "https://github.com/yourname/folio"
+repository = "https://github.com/yaMailzyy/Folio"
 
 [dependencies]
 anyhow = "1"
