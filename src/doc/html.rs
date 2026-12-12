@@ -2,6 +2,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use ego_tree::NodeRef;
+use scraper::node::Element;
 use scraper::{Html, Node, Selector};
 
 use crate::doc::decode_text;
@@ -43,6 +44,18 @@ pub fn parse_document_file(bytes: &[u8], path: &Path) -> Result<Document> {
 /// Convert the body of an HTML/XHTML document into styled blocks.
 /// Returns the blocks and the text of the first level-1 heading, if any.
 pub fn blocks_from_html(html: &str) -> (Vec<Block>, Option<String>) {
+    blocks_from_html_with_images(html, &mut |_| None)
+}
+
+/// Like [`blocks_from_html`], but asks `resolve` for the key of every image
+/// referenced by the document. Returning `None` drops the image.
+///
+/// The shared walker stays format-agnostic: EPUB supplies archive paths,
+/// standalone HTML has no image store and passes a resolver that always fails.
+pub fn blocks_from_html_with_images(
+    html: &str,
+    resolve: &mut dyn FnMut(&str) -> Option<String>,
+) -> (Vec<Block>, Option<String>) {
     let document = Html::parse_document(html);
     let body_selector = Selector::parse("body").expect("valid selector");
     let body = document
@@ -51,7 +64,7 @@ pub fn blocks_from_html(html: &str) -> (Vec<Block>, Option<String>) {
         .unwrap_or_else(|| document.root_element());
 
     let mut blocks = Vec::new();
-    walk_blocks(*body, &mut blocks, false);
+    walk_blocks(*body, &mut blocks, false, resolve);
 
     let heading_selector = Selector::parse("h1").expect("valid selector");
     let heading = document
@@ -62,7 +75,12 @@ pub fn blocks_from_html(html: &str) -> (Vec<Block>, Option<String>) {
     (blocks, heading)
 }
 
-fn walk_blocks(node: NodeRef<Node>, out: &mut Vec<Block>, quoted: bool) {
+fn walk_blocks(
+    node: NodeRef<Node>,
+    out: &mut Vec<Block>,
+    quoted: bool,
+    resolve: &mut dyn FnMut(&str) -> Option<String>,
+) {
     for child in node.children() {
         match child.value() {
             Node::Element(element) => {
@@ -71,19 +89,17 @@ fn walk_blocks(node: NodeRef<Node>, out: &mut Vec<Block>, quoted: bool) {
                     "script" | "style" | "head" | "template" | "noscript" => {}
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         let level = name[1..].parse::<u8>().unwrap_or(1);
-                        let inlines = inline_children(child, InlineStyle::default());
-                        push_block(out, BlockKind::Heading(level), inlines);
+                        push_inline_blocks(out, BlockKind::Heading(level), child, resolve);
                     }
                     "p" => {
-                        let inlines = inline_children(child, InlineStyle::default());
                         let kind = if quoted {
                             BlockKind::Quote
                         } else {
                             BlockKind::Paragraph
                         };
-                        push_block(out, kind, inlines);
+                        push_inline_blocks(out, kind, child, resolve);
                     }
-                    "blockquote" => walk_blocks(child, out, true),
+                    "blockquote" => walk_blocks(child, out, true, resolve),
                     "pre" => {
                         let text = element_text_preserve(child);
                         if !text.trim().is_empty() {
@@ -97,6 +113,7 @@ fn walk_blocks(node: NodeRef<Node>, out: &mut Vec<Block>, quoted: bool) {
                         kind: BlockKind::Rule,
                         inlines: Vec::new(),
                     }),
+                    "img" | "image" => push_image_block(out, element, resolve),
                     "ul" | "ol" => {
                         let ordered = name == "ol";
                         let mut index = 1usize;
@@ -110,53 +127,31 @@ fn walk_blocks(node: NodeRef<Node>, out: &mut Vec<Block>, quoted: bool) {
                                     "•".to_string()
                                 };
                                 index += 1;
-                                let inlines = inline_children(item, InlineStyle::default());
-                                push_block(out, BlockKind::ListItem(Some(marker)), inlines);
+                                push_inline_blocks(
+                                    out,
+                                    BlockKind::ListItem(Some(marker)),
+                                    item,
+                                    resolve,
+                                );
                             }
                         }
                     }
-                    "table" => {
-                        for row in child
-                            .descendants()
-                            .filter_map(|node| node.value().as_element().map(|e| (node, e)))
-                            .filter(|(_, e)| e.name() == "tr")
-                        {
-                            let cells: Vec<String> =
-                                row.0
-                                    .children()
-                                    .filter_map(|cell| {
-                                        let element = cell.value().as_element()?;
-                                        if element.name() == "td" || element.name() == "th" {
-                                            Some(collapse_text(cell.descendants().filter_map(
-                                                |n| n.value().as_text().map(|t| &*t.text),
-                                            )))
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .filter(|cell| !cell.is_empty())
-                                    .collect();
-                            if !cells.is_empty() {
-                                out.push(Block::paragraph(cells.join(" · ")));
-                            }
-                        }
-                    }
+                    "table" => walk_table(child, out, resolve),
                     "div" | "section" | "article" | "header" | "footer" | "main" | "aside"
                     | "figure" | "figcaption" | "body" | "html" | "nav" => {
-                        walk_blocks(child, out, quoted);
+                        walk_blocks(child, out, quoted, resolve);
                     }
                     "br" => {}
                     _ => {
                         if has_block_descendant(child) {
-                            walk_blocks(child, out, quoted);
+                            walk_blocks(child, out, quoted, resolve);
                         } else {
-                            let inlines = inline_children(child, InlineStyle::default());
                             let kind = if quoted {
                                 BlockKind::Quote
                             } else {
                                 BlockKind::Paragraph
                             };
-                            push_block(out, kind, inlines);
+                            push_inline_blocks(out, kind, child, resolve);
                         }
                     }
                 }
@@ -172,29 +167,108 @@ fn walk_blocks(node: NodeRef<Node>, out: &mut Vec<Block>, quoted: bool) {
     }
 }
 
-fn push_block(out: &mut Vec<Block>, kind: BlockKind, inlines: Vec<Inline>) {
-    let inlines = clean_inlines(inlines);
-    if inlines.is_empty() {
-        return;
+/// Tables are flattened into one paragraph per row. Images are kept as image
+/// blocks and emitted after the row they belong to.
+fn walk_table(
+    table: NodeRef<Node>,
+    out: &mut Vec<Block>,
+    resolve: &mut dyn FnMut(&str) -> Option<String>,
+) {
+    for row in table
+        .descendants()
+        .filter_map(|node| node.value().as_element().map(|e| (node, e)))
+        .filter(|(_, e)| e.name() == "tr")
+    {
+        let mut cells: Vec<String> = Vec::new();
+        let mut images: Vec<Block> = Vec::new();
+        for cell in row.0.children() {
+            let Some(element) = cell.value().as_element() else {
+                continue;
+            };
+            if element.name() != "td" && element.name() != "th" {
+                continue;
+            }
+            let mut blocks = Vec::new();
+            push_inline_blocks(&mut blocks, BlockKind::Paragraph, cell, resolve);
+            let mut text = String::new();
+            for block in blocks {
+                if matches!(block.kind, BlockKind::Image(_)) {
+                    images.push(block);
+                    continue;
+                }
+                let value = collapse_text(block.inlines.iter().map(|inline| inline.text.as_str()));
+                if !value.is_empty() {
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str(&value);
+                }
+            }
+            if !text.is_empty() {
+                cells.push(text);
+            }
+        }
+        if !cells.is_empty() {
+            out.push(Block::paragraph(cells.join(" · ")));
+        }
+        out.append(&mut images);
     }
-    out.push(Block { kind, inlines });
 }
 
-fn inline_children(node: NodeRef<Node>, base: InlineStyle) -> Vec<Inline> {
-    let mut out = Vec::new();
+/// Collect the inline content of a block, splitting it around images.
+fn push_inline_blocks(
+    out: &mut Vec<Block>,
+    kind: BlockKind,
+    node: NodeRef<Node>,
+    resolve: &mut dyn FnMut(&str) -> Option<String>,
+) {
+    let mut pending = Vec::new();
+    let mut marker_pending = matches!(kind, BlockKind::ListItem(Some(_)));
+    collect_inline_blocks(
+        node,
+        &InlineStyle::default(),
+        out,
+        &kind,
+        &mut pending,
+        &mut marker_pending,
+        resolve,
+    );
+    flush_inline_block(out, &kind, &mut pending, &mut marker_pending);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_inline_blocks(
+    node: NodeRef<Node>,
+    base: &InlineStyle,
+    out: &mut Vec<Block>,
+    kind: &BlockKind,
+    pending: &mut Vec<Inline>,
+    marker_pending: &mut bool,
+    resolve: &mut dyn FnMut(&str) -> Option<String>,
+) {
     for child in node.children() {
         match child.value() {
-            Node::Text(text) => append_text(&mut out, &text.text, base.clone()),
+            Node::Text(text) => append_text(pending, &text.text, base.clone()),
             Node::Element(element) => {
                 let name = element.name();
                 let mut style = base.clone();
                 match name {
                     "script" | "style" | "template" => continue,
                     "br" => {
-                        out.push(Inline {
+                        pending.push(Inline {
                             text: "\n".to_string(),
-                            style: style.clone(),
+                            style,
                         });
+                        continue;
+                    }
+                    "img" | "image" => {
+                        if let Some(key) = image_key(element, resolve) {
+                            flush_inline_block(out, kind, pending, marker_pending);
+                            out.push(Block {
+                                kind: BlockKind::Image(key),
+                                inlines: Vec::new(),
+                            });
+                        }
                         continue;
                     }
                     "strong" | "b" => style.bold = true,
@@ -207,13 +281,61 @@ fn inline_children(node: NodeRef<Node>, base: InlineStyle) -> Vec<Inline> {
                     }
                     _ => {}
                 }
-                let mut children = inline_children(child, style);
-                out.append(&mut children);
+                collect_inline_blocks(child, &style, out, kind, pending, marker_pending, resolve);
             }
             _ => {}
         }
     }
-    out
+}
+
+fn flush_inline_block(
+    out: &mut Vec<Block>,
+    kind: &BlockKind,
+    pending: &mut Vec<Inline>,
+    marker_pending: &mut bool,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let inlines = clean_inlines(std::mem::take(pending));
+    if inlines.is_empty() {
+        return;
+    }
+    let kind = match kind {
+        BlockKind::ListItem(Some(marker)) if *marker_pending => {
+            *marker_pending = false;
+            BlockKind::ListItem(Some(marker.clone()))
+        }
+        BlockKind::ListItem(_) => BlockKind::ListItem(None),
+        other => other.clone(),
+    };
+    out.push(Block { kind, inlines });
+}
+
+fn push_image_block(
+    out: &mut Vec<Block>,
+    element: &Element,
+    resolve: &mut dyn FnMut(&str) -> Option<String>,
+) {
+    if let Some(key) = image_key(element, resolve) {
+        out.push(Block {
+            kind: BlockKind::Image(key),
+            inlines: Vec::new(),
+        });
+    }
+}
+
+/// Find the source of an `<img>` or SVG `<image>` and resolve it to a key.
+fn image_key(element: &Element, resolve: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {
+    let src = element
+        .attr("src")
+        .or_else(|| {
+            element
+                .attrs()
+                .find_map(|(name, value)| (name == "href").then_some(value))
+        })?
+        .trim();
+    resolve(src)
 }
 
 fn append_text(out: &mut Vec<Inline>, text: &str, style: InlineStyle) {
@@ -345,5 +467,44 @@ mod tests {
         );
         assert_eq!(blocks[0].text(), "One & two");
         assert!(matches!(blocks[2].kind, BlockKind::Quote));
+    }
+
+    #[test]
+    fn images_split_paragraphs_and_keep_order() {
+        let mut resolve = |src: &str| (src == "pic.png").then(|| "pic.png".to_string());
+        let (blocks, _) = blocks_from_html_with_images(
+            "<body><h1>Title</h1><p>Before <img src=\"pic.png\"/> after</p>\
+             <p><img src=\"remote.png\"/></p><img src=\"pic.png\"/></body>",
+            &mut resolve,
+        );
+        assert!(matches!(blocks[0].kind, BlockKind::Heading(1)));
+        assert_eq!(blocks[1].text(), "Before");
+        assert!(matches!(&blocks[2].kind, BlockKind::Image(key) if key == "pic.png"));
+        assert_eq!(blocks[3].text(), "after");
+        assert!(matches!(&blocks[4].kind, BlockKind::Image(key) if key == "pic.png"));
+        assert_eq!(blocks.len(), 5);
+    }
+
+    #[test]
+    fn svg_image_href_is_resolved() {
+        let mut resolve = |src: &str| (src == "art.svg").then(|| "art.svg".to_string());
+        let (blocks, _) = blocks_from_html_with_images(
+            "<body><svg><image xlink:href=\"art.svg\"/></svg></body>",
+            &mut resolve,
+        );
+        assert!(matches!(&blocks[0].kind, BlockKind::Image(key) if key == "art.svg"));
+    }
+
+    #[test]
+    fn list_marker_is_emitted_once_around_images() {
+        let mut resolve = |_src: &str| Some("pic.png".to_string());
+        let (blocks, _) = blocks_from_html_with_images(
+            "<body><ul><li>One <img src=\"pic.png\"/> two</li></ul></body>",
+            &mut resolve,
+        );
+        assert!(matches!(&blocks[0].kind, BlockKind::ListItem(Some(marker)) if marker == "•"));
+        assert!(matches!(blocks[1].kind, BlockKind::Image(_)));
+        assert_eq!(blocks[2].text(), "two");
+        assert!(matches!(blocks[2].kind, BlockKind::ListItem(None)));
     }
 }

@@ -17,13 +17,20 @@ use anyhow::{Context, Result};
 
 use crate::model::{Document, Format};
 
-const CACHE_VERSION: u32 = 5;
+const CACHE_VERSION: u32 = 6;
 const MAX_SOURCE_FILE_SIZE: u64 = 512 * 1024 * 1024;
 
 /// Upper bound for a single decompressed archive entry. Books are text, and
 /// covers are normalized later; refusing gigantic entries protects the reader
 /// from a malicious or broken archive (zip-bomb).
 pub const MAX_DECOMPRESSED_ENTRY: u64 = 64 * 1024 * 1024;
+
+/// A single embedded illustration over this size is ignored, so a malformed
+/// book cannot exhaust memory while it is being parsed.
+pub const MAX_INLINE_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+
+/// Total budget for inline illustrations kept in one document.
+pub const MAX_INLINE_IMAGES_TOTAL: usize = 96 * 1024 * 1024;
 
 /// Load a document from disk, transparently using the parsed cache when the
 /// source file has not changed.
@@ -187,14 +194,23 @@ pub fn read_zip_text<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -
 }
 
 pub fn read_zip_bytes<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Option<Vec<u8>> {
+    read_zip_bytes_limited(zip, name, MAX_DECOMPRESSED_ENTRY)
+}
+
+/// Read one archive entry, refusing to allocate more than `limit` bytes.
+pub fn read_zip_bytes_limited<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+    limit: u64,
+) -> Option<Vec<u8>> {
     let mut file = zip.by_name(name).ok()?;
-    if file.size() > MAX_DECOMPRESSED_ENTRY {
+    if file.size() > limit {
         return None;
     }
     let mut bytes = Vec::with_capacity(file.size().min(1024 * 1024) as usize);
-    let mut limited = (&mut file).take(MAX_DECOMPRESSED_ENTRY + 1);
+    let mut limited = (&mut file).take(limit + 1);
     limited.read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MAX_DECOMPRESSED_ENTRY {
+    if bytes.len() as u64 > limit {
         return None;
     }
     Some(bytes)

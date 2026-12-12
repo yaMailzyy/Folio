@@ -2,7 +2,7 @@
 //! the metadata, the spine (reading order) and the manifest. Every spine item
 //! is converted to styled blocks by the shared HTML walker.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
@@ -12,8 +12,11 @@ use quick_xml::events::{BytesStart, Event};
 use scraper::{Html, Selector};
 use zip::ZipArchive;
 
-use crate::doc::html::blocks_from_html;
-use crate::doc::{MAX_DECOMPRESSED_ENTRY, dir_of, read_zip_bytes, read_zip_text, resolve_zip_path};
+use crate::doc::html::blocks_from_html_with_images;
+use crate::doc::{
+    MAX_DECOMPRESSED_ENTRY, MAX_INLINE_IMAGE_BYTES, MAX_INLINE_IMAGES_TOTAL, dir_of,
+    read_zip_bytes, read_zip_bytes_limited, read_zip_text, resolve_zip_path,
+};
 use crate::model::{Block, BlockKind, Chapter, Document, Format};
 
 const MAX_ARCHIVE_ENTRIES: usize = 20_000;
@@ -132,6 +135,20 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
 
     let titles = load_titles(&mut zip, &package, &base);
 
+    // Manifest-declared images are the ones worth resolving inside chapters.
+    // The resolver also accepts well-known extensions for books that forget to
+    // list every illustration in the manifest.
+    let image_paths: HashSet<String> = package
+        .manifest
+        .iter()
+        .filter(|item| {
+            is_supported_image_media_type(&item.media_type)
+                || has_supported_image_extension(&item.href)
+        })
+        .map(|item| normalize_key(&resolve_zip_path(&base, &item.href)))
+        .collect();
+    let mut image_budget = 0usize;
+
     let mut spine_items: Vec<&ManifestItem> = package
         .spine
         .iter()
@@ -151,7 +168,19 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
         let Some(markup) = read_text(&mut zip, &zip_path) else {
             continue;
         };
-        let (blocks, heading) = blocks_from_html(&markup);
+        let chapter_base = dir_of(&zip_path);
+        let mut resolve = |src: &str| {
+            resolve_epub_image(
+                &mut zip,
+                &chapter_base,
+                &image_paths,
+                &mut doc.images,
+                &mut image_budget,
+                src,
+            )
+        };
+        let (blocks, heading) = blocks_from_html_with_images(&markup, &mut resolve);
+        drop(resolve);
         if blocks.iter().all(Block::is_empty) {
             continue;
         }
@@ -217,6 +246,97 @@ fn find_name<R: Read + Seek>(zip: &ZipArchive<R>, name: &str) -> Option<String> 
         .flatten()
         .find(|candidate| candidate.eq_ignore_ascii_case(&wanted))
         .map(|candidate| candidate.to_string())
+}
+
+fn read_bytes_limited<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    name: &str,
+    limit: u64,
+) -> Option<Vec<u8>> {
+    if let Some(bytes) = read_zip_bytes_limited(zip, name, limit) {
+        return Some(bytes);
+    }
+    let actual = find_name(zip, name)?;
+    read_zip_bytes_limited(zip, &actual, limit)
+}
+
+/// Resolve one chapter image reference to a stored image key.
+///
+/// Remote sources, `data:` URIs, unsupported formats, duplicates, images that
+/// exceed the per-image budget and 1x1 tracking pixels are ignored.
+fn resolve_epub_image<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    base: &str,
+    declared: &HashSet<String>,
+    images: &mut HashMap<String, Vec<u8>>,
+    budget: &mut usize,
+    src: &str,
+) -> Option<String> {
+    let src = src.trim();
+    if src.is_empty()
+        || src.starts_with('#')
+        || src.starts_with("//")
+        || src.contains("://")
+        || src
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
+        return None;
+    }
+    let src = src.split(['?', '#']).next().unwrap_or(src);
+    let path = resolve_zip_path(base, src);
+    let key = normalize_key(&path);
+    if images.contains_key(&key) {
+        return Some(key);
+    }
+    if !declared.contains(&key) && !has_supported_image_extension(&key) {
+        return None;
+    }
+
+    let remaining = MAX_INLINE_IMAGES_TOTAL.saturating_sub(*budget);
+    let limit = MAX_INLINE_IMAGE_BYTES.min(remaining) as u64;
+    if limit == 0 {
+        return None;
+    }
+    let bytes = read_bytes_limited(zip, &path, limit)?;
+    let (width, height) = image_dimensions(&bytes)?;
+    if width <= 1 && height <= 1 {
+        return None;
+    }
+    *budget += bytes.len();
+    images.insert(key.clone(), bytes);
+    Some(key)
+}
+
+fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let format = image::guess_format(bytes).ok()?;
+    if !matches!(
+        format,
+        image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Gif
+    ) {
+        return None;
+    }
+    image::ImageReader::with_format(Cursor::new(bytes), format)
+        .into_dimensions()
+        .ok()
+}
+
+fn is_supported_image_media_type(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+    )
+}
+
+fn has_supported_image_extension(path: &str) -> bool {
+    path.rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .is_some_and(|extension| {
+            matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
+        })
 }
 
 fn rootfile_path(container: &str) -> Option<String> {
@@ -575,6 +695,71 @@ mod tests {
         assert_eq!(
             titles.get("oebps/ch1.xhtml").map(String::as_str),
             Some("Chapter One")
+        );
+    }
+
+    #[test]
+    fn parses_inline_images_and_skips_tracking_pixels() {
+        use std::io::Write as _;
+
+        use zip::ZipWriter;
+        use zip::write::SimpleFileOptions;
+
+        fn png(width: u32, height: u32) -> Vec<u8> {
+            let image =
+                image::RgbaImage::from_pixel(width, height, image::Rgba([180, 40, 40, 255]));
+            let mut out = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image)
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        }
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let container = r#"<?xml version="1.0"?>
+            <container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#;
+        let opf = r#"<?xml version="1.0"?>
+            <package><metadata><dc:title>Pictures</dc:title></metadata>
+              <manifest>
+                <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+                <item id="pic" href="images/pic.png" media-type="image/png"/>
+                <item id="tiny" href="images/tiny.png" media-type="image/png"/>
+              </manifest>
+              <spine><itemref idref="ch1"/></spine>
+            </package>"#;
+        let chapter = r#"<html><body><h1>One</h1><p>Before</p>
+            <p><img src="../images/pic.png"/></p>
+            <p><img src="../images/tiny.png"/></p>
+            <p><img src="https://example.com/remote.png"/></p></body></html>"#;
+        for (name, bytes) in [
+            ("mimetype", b"application/epub+zip".as_slice()),
+            ("META-INF/container.xml", container.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/text/ch1.xhtml", chapter.as_bytes()),
+        ] {
+            writer.start_file(name, stored).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.start_file("OEBPS/images/pic.png", stored).unwrap();
+        writer.write_all(&png(4, 3)).unwrap();
+        writer.start_file("OEBPS/images/tiny.png", stored).unwrap();
+        writer.write_all(&png(1, 1)).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+
+        let doc = parse(&bytes, Path::new("pictures.epub")).unwrap();
+        assert_eq!(doc.images.len(), 1);
+        assert!(doc.images.contains_key("oebps/images/pic.png"));
+        assert!(!doc.images.contains_key("oebps/images/tiny.png"));
+        assert!(
+            doc.chapters
+                .iter()
+                .flat_map(|chapter| &chapter.blocks)
+                .any(|block| matches!(
+                    &block.kind,
+                    BlockKind::Image(key) if key == "oebps/images/pic.png"
+                ))
         );
     }
 }

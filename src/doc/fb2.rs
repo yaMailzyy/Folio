@@ -6,13 +6,9 @@ use base64::Engine as _;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader;
 
+use crate::doc::{MAX_INLINE_IMAGE_BYTES, MAX_INLINE_IMAGES_TOTAL};
 use crate::model::{Block, BlockKind, Chapter, Document, Format, Inline, InlineStyle};
 
-/// A single embedded illustration over this size is ignored, so a malformed
-/// book cannot exhaust memory while it is being parsed.
-const MAX_INLINE_IMAGE_BYTES: usize = 12 * 1024 * 1024;
-/// Total budget for inline illustrations kept in a document.
-const MAX_INLINE_IMAGES_TOTAL: usize = 96 * 1024 * 1024;
 /// Longest note text shown in the hover tooltip.
 const MAX_NOTE_CHARS: usize = 2_000;
 

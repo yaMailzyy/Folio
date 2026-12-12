@@ -21,9 +21,10 @@ you highlighted, and gives you a quiet library to browse when you are done.
   small *Next chapter* link at the end). The current page and percentage sit in
   a thin, unobtrusive strip above the text. In Paged mode the sliver of the next
   page's first line can be shown or hidden from **Settings → Reading**.
-- **FB2 illustrations** — images embedded in FictionBook files are drawn inline
-  at their natural size. They decode in the background and only while visible,
-  so illustration-heavy pages open without a pause or a memory spike.
+- **Illustrations** — images embedded in FB2 and EPUB files are drawn inline at
+  their natural size. They decode in the background and only while visible, so
+  illustration-heavy pages open without a pause or a memory spike. Remote,
+  SVG and 1×1 tracking images are skipped.
 - **Footnote previews** — hover a reference such as `[1]` to see the matching
   note or footnote in a tooltip without leaving the page.
 - **Progress** — the reading position is saved per book and restored the next
@@ -151,10 +152,8 @@ registering its extension in `doc::load` and `import`.
 ## Roadmap
 
 - [ ] PDF page rendering (currently text extraction only)
-- [ ] Illustrations in EPUB/XHTML (currently FB2 only)
 - [ ] Custom user fonts
 - [ ] Export/import of annotations
-- [ ] EPUB 3 navigation documents
 - [ ] Full-text indexing across the library
 
 ## License
