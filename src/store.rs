@@ -242,7 +242,7 @@ impl Store {
                 doc.title,
                 doc.author,
                 doc.format.as_str(),
-                doc.cover,
+                doc.cover.as_deref(),
                 now,
                 doc.total_chars() as i64,
                 doc.estimated_pages(),

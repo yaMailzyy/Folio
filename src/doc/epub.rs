@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Seek};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use quick_xml::Reader;
@@ -195,7 +196,7 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
 
     if let Some(cover) = package.cover_item() {
         let cover_path = resolve_zip_path(&base, &cover.href);
-        doc.cover = read_bytes(&mut zip, &cover_path);
+        doc.cover = read_bytes(&mut zip, &cover_path).map(Arc::from);
     }
 
     if doc.title.trim().is_empty() {
@@ -268,7 +269,7 @@ fn resolve_epub_image<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     base: &str,
     declared: &HashSet<String>,
-    images: &mut HashMap<String, Vec<u8>>,
+    images: &mut HashMap<String, Arc<[u8]>>,
     budget: &mut usize,
     src: &str,
 ) -> Option<String> {
@@ -304,7 +305,7 @@ fn resolve_epub_image<R: Read + Seek>(
         return None;
     }
     *budget += bytes.len();
-    images.insert(key.clone(), bytes);
+    images.insert(key.clone(), Arc::from(bytes));
     Some(key)
 }
 

@@ -294,7 +294,8 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
                                 && image_budget + bytes.len() <= MAX_INLINE_IMAGES_TOTAL
                             {
                                 image_budget += bytes.len();
-                                doc.images.insert(std::mem::take(&mut binary_id), bytes);
+                                doc.images
+                                    .insert(std::mem::take(&mut binary_id), bytes.into());
                             }
                         }
                         binary_data.clear();
@@ -764,7 +765,10 @@ mod tests {
 </FictionBook>"##;
         let doc = parse(xml.as_bytes(), Path::new("test.fb2")).unwrap();
         assert_eq!(doc.chapters.len(), 1, "notes must not become a chapter");
-        assert_eq!(doc.images.get("pic1"), Some(&b"ABC".to_vec()));
+        assert_eq!(
+            doc.images.get("pic1").map(|bytes| bytes.as_ref()),
+            Some(b"ABC".as_slice())
+        );
         assert_eq!(doc.cover.as_deref(), Some(b"ABC".as_slice()));
         assert_eq!(
             doc.notes.get("n1").map(String::as_str),

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -167,10 +167,12 @@ pub struct Document {
     pub language: String,
     pub chapters: Vec<Chapter>,
     /// Normalized PNG cover bytes, if the source had one.
-    pub cover: Option<Vec<u8>>,
+    pub cover: Option<Arc<[u8]>>,
     /// Inline illustrations keyed by the id/href used in the source document.
+    /// Bytes are reference-counted so a background decode can read them
+    /// without copying the whole image.
     #[serde(default)]
-    pub images: HashMap<String, Vec<u8>>,
+    pub images: HashMap<String, Arc<[u8]>>,
     /// Footnote and endnote texts keyed by their anchor id. The reader shows
     /// these in a tooltip when the pointer rests on a reference such as `[1]`.
     #[serde(default)]
@@ -380,6 +382,23 @@ pub fn chapter_char_count(chapter: &Chapter, separator: &str) -> usize {
     count
 }
 
+/// Character range of every block in the layout text, without building that
+/// text. The reader only needs the ranges for image placement and locators.
+pub fn chapter_block_ranges(chapter: &Chapter, separator: &str) -> Vec<Range<usize>> {
+    let sep = separator.chars().count();
+    let mut ranges = Vec::with_capacity(chapter.blocks.len());
+    let mut chars = 0usize;
+    for (i, block) in chapter.blocks.iter().enumerate() {
+        if i > 0 {
+            chars += sep;
+        }
+        let start = chars;
+        chars += block.char_count();
+        ranges.push(start..chars);
+    }
+    ranges
+}
+
 /// Build the text used for layout, along with the character range of every block.
 pub fn chapter_layout_text(chapter: &Chapter, separator: &str) -> (String, Vec<Range<usize>>) {
     let mut text = String::new();
@@ -527,6 +546,21 @@ mod tests {
     }
 
     #[test]
+    fn image_bytes_roundtrip_through_the_cache() {
+        let mut doc = Document::default();
+        doc.images.insert("pic".into(), Arc::from(vec![1u8, 2, 3]));
+        doc.cover = Some(Arc::from(vec![4u8, 5]));
+
+        let bytes = bincode::serialize(&doc).unwrap();
+        let decoded: Document = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(
+            decoded.images.get("pic").map(|bytes| bytes.as_ref()),
+            Some(&[1u8, 2, 3][..])
+        );
+        assert_eq!(decoded.cover.as_deref(), Some(&[4u8, 5][..]));
+    }
+
+    #[test]
     fn layout_ranges() {
         let chapter = Chapter {
             title: String::new(),
@@ -535,5 +569,6 @@ mod tests {
         let (text, ranges) = chapter_layout_text(&chapter, "\n\n");
         assert_eq!(text, "abc\n\nde");
         assert_eq!(ranges, vec![0..3, 5..7]);
+        assert_eq!(chapter_block_ranges(&chapter, "\n\n"), ranges);
     }
 }

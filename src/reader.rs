@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui::text::{CCursor, Galley, LayoutJob, TextFormat};
@@ -67,6 +68,13 @@ struct DecodedImage {
     width: usize,
     height: usize,
     pixels: Vec<u8>,
+}
+
+/// A decode in flight. Dropping the receiver does not stop the worker, so a
+/// cancellation flag lets a chapter change retire old work early.
+struct ImageJob {
+    receiver: Receiver<Option<DecodedImage>>,
+    cancel: Arc<AtomicBool>,
 }
 
 /// Longest edge of an inline illustration texture. A page column is at most
@@ -174,7 +182,7 @@ pub struct Reader {
     /// Intrinsic pixel dimensions read from image headers, without decoding.
     image_dims: HashMap<String, Option<(u32, u32)>>,
     /// Background decode jobs currently in flight.
-    image_jobs: HashMap<String, Receiver<Option<DecodedImage>>>,
+    image_jobs: HashMap<String, ImageJob>,
     /// Images requested or painted during the current frame; used to drop
     /// textures that scrolled away.
     visible_images: HashSet<String>,
@@ -906,18 +914,42 @@ impl Reader {
         // window resize or a mode switch must not lose the reader's place.
         let anchor = self.current_locator();
 
-        let chapter = self
+        // Read image header dimensions before borrowing the chapter: the
+        // dimensions cache lives on `self` and needs a mutable borrow.
+        let image_keys: Vec<String> = self
             .doc
             .chapters
             .get(self.chapter)
-            .cloned()
+            .map(|chapter| {
+                chapter
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match &block.kind {
+                        BlockKind::Image(key) => Some(key.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
-        let title = chapter.title.clone();
-        let (_, ranges) = crate::model::chapter_layout_text(&chapter, "\n\n");
+        let image_dims: Vec<Option<(u32, u32)>> =
+            image_keys.iter().map(|key| self.image_dims(key)).collect();
+        let mut image_dims = image_dims.into_iter();
+
+        // Lay the chapter out straight from the document; no clone and no
+        // throwaway layout string are needed.
+        let chapter = self.doc.chapters.get(self.chapter);
+        let title = chapter
+            .map(|chapter| chapter.title.clone())
+            .unwrap_or_default();
+        let ranges = chapter
+            .map(|chapter| crate::model::chapter_block_ranges(chapter, "\n\n"))
+            .unwrap_or_default();
         let show_title = !title.is_empty()
-            && !chapter.blocks.first().is_some_and(|block| {
-                matches!(block.kind, BlockKind::Heading(1..=3))
-                    && block.text().trim().eq_ignore_ascii_case(title.trim())
+            && !chapter.is_some_and(|chapter| {
+                chapter.blocks.first().is_some_and(|block| {
+                    matches!(block.kind, BlockKind::Heading(1..=3))
+                        && block.text().trim().eq_ignore_ascii_case(title.trim())
+                })
             });
 
         let mut job = LayoutJob::default();
@@ -942,38 +974,42 @@ impl Reader {
         }
 
         let mut image_sizes: Vec<(usize, String, Vec2)> = Vec::new();
-        for (index, block) in chapter.blocks.iter().enumerate() {
-            // With a title the layout prefix already ends in "\n\n", so the
-            // first block starts exactly at `prefix`; adding another separator
-            // here would shift every block-0 offset by two characters.
-            if index > 0 {
-                let sep = TextFormat {
-                    font_id: FontId::new(body, families.regular.clone()),
-                    color: palette.text,
-                    line_height: Some(body * spacing),
-                    ..Default::default()
+        if let Some(chapter) = chapter {
+            for (index, block) in chapter.blocks.iter().enumerate() {
+                // With a title the layout prefix already ends in "\n\n", so the
+                // first block starts exactly at `prefix`; adding another separator
+                // here would shift every block-0 offset by two characters.
+                if index > 0 {
+                    let sep = TextFormat {
+                        font_id: FontId::new(body, families.regular.clone()),
+                        color: palette.text,
+                        line_height: Some(body * spacing),
+                        ..Default::default()
+                    };
+                    job.append("\n\n", 0.0, sep);
+                }
+                let image_size = if let BlockKind::Image(_key) = &block.kind {
+                    // Read the size from the image header only. Decoding happens
+                    // in the background for images that are actually on screen.
+                    image_dims
+                        .next()
+                        .flatten()
+                        .map(|dims| fit_image(dims, pixels_per_point, width, image_max_height))
+                } else {
+                    None
                 };
-                job.append("\n\n", 0.0, sep);
-            }
-            let image_size = if let BlockKind::Image(key) = &block.kind {
-                // Read the size from the image header only. Decoding happens in
-                // the background for images that are actually on screen.
-                self.image_dims(key)
-                    .map(|dims| fit_image(dims, pixels_per_point, width, image_max_height))
-            } else {
-                None
-            };
-            let placed = append_block(
-                &mut job, block, body, spacing, families, palette, image_size,
-            );
-            if let (Some(size), BlockKind::Image(key)) = (placed, &block.kind) {
-                image_sizes.push((index, key.clone(), size));
+                let placed = append_block(
+                    &mut job, block, body, spacing, families, palette, image_size,
+                );
+                if let (Some(size), BlockKind::Image(key)) = (placed, &block.kind) {
+                    image_sizes.push((index, key.clone(), size));
+                }
             }
         }
 
         let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
         let pages = paginate(&galley, height);
-        let links = collect_links(&chapter);
+        let links = chapter.map(collect_links).unwrap_or_default();
         let images = image_sizes
             .into_iter()
             .filter_map(|(index, key, size)| {
@@ -1003,6 +1039,20 @@ impl Reader {
             chapter: self.chapter,
         };
 
+        // Keys referenced by the new chapter are the only ones worth keeping.
+        let used: HashSet<&str> = chapter
+            .map(|chapter| {
+                chapter
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match &block.kind {
+                        BlockKind::Image(key) => Some(key.as_str()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let target_char = if let Some(locator) = self.pending_locator.take() {
             char_of(&layout, locator)
         } else if self.pending_last_page {
@@ -1020,19 +1070,17 @@ impl Reader {
 
         // Keep decoded illustrations for the open chapter only, so a book with
         // hundreds of figures cannot exhaust GPU memory as it is read through.
-        let used: std::collections::HashSet<&str> = chapter
-            .blocks
-            .iter()
-            .filter_map(|block| match &block.kind {
-                BlockKind::Image(key) => Some(key.as_str()),
-                _ => None,
-            })
-            .collect();
         self.image_textures
             .retain(|key, _| used.contains(key.as_str()));
-        // Cancel (by dropping the receiver) any decode that belonged to the
-        // previous chapter; its result would only be evicted later anyway.
-        self.image_jobs.retain(|key, _| used.contains(key.as_str()));
+        // Cancel any decode that belongs to the previous chapter; its result
+        // would only be evicted later anyway.
+        self.image_jobs.retain(|key, job| {
+            let keep = used.contains(key.as_str());
+            if !keep {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            keep
+        });
 
         if self.session_start_page == 1 {
             self.session_start_page = self.doc.estimated_page(target_locator);
@@ -1073,13 +1121,16 @@ impl Reader {
         let target_edge = ((target.x.max(target.y) * ctx.pixels_per_point()).ceil() as u32)
             .clamp(64, IMAGE_TEXTURE_MAX_EDGE);
         let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
         let repaint = ctx.clone();
         std::thread::spawn(move || {
-            let decoded = decode_inline_image(&bytes, target_edge);
+            let decoded = decode_inline_image_cancellable(&bytes, target_edge, &worker_cancel);
             let _ = sender.send(decoded);
             repaint.request_repaint();
         });
-        self.image_jobs.insert(key.to_string(), receiver);
+        self.image_jobs
+            .insert(key.to_string(), ImageJob { receiver, cancel });
         ctx.request_repaint_after(std::time::Duration::from_millis(40));
     }
 
@@ -1087,8 +1138,8 @@ impl Reader {
     /// thread, where the egui context lives.
     fn poll_image_jobs(&mut self, ctx: &egui::Context) {
         let mut finished = Vec::new();
-        for (key, receiver) in &self.image_jobs {
-            match receiver.try_recv() {
+        for (key, job) in &self.image_jobs {
+            match job.receiver.try_recv() {
                 Ok(decoded) => finished.push((key.clone(), decoded)),
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => finished.push((key.clone(), None)),
@@ -1605,6 +1656,16 @@ impl Reader {
     }
 }
 
+impl Drop for Reader {
+    fn drop(&mut self) {
+        // Decode threads outlive the receiver, so tell them to stop before the
+        // reader (and its document) goes away.
+        for job in self.image_jobs.values() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 fn font_key(families: &Families, settings: &Settings) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1775,19 +1836,37 @@ fn fit_image(pixels: (u32, u32), pixels_per_point: f32, max_width: f32, max_heig
 
 /// Decode an image on a worker thread, scaling it down to `target_edge` when it
 /// is larger than the space it will occupy on screen.
+#[cfg(test)]
 fn decode_inline_image(bytes: &[u8], target_edge: u32) -> Option<DecodedImage> {
+    decode_inline_image_cancellable(bytes, target_edge, &AtomicBool::new(false))
+}
+
+fn decode_inline_image_cancellable(
+    bytes: &[u8],
+    target_edge: u32,
+    cancelled: &AtomicBool,
+) -> Option<DecodedImage> {
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
     let image = crate::util::decode_image_bounded(
         bytes,
         IMAGE_DECODE_MAX_EDGE,
         IMAGE_DECODE_MAX_EDGE,
         IMAGE_DECODE_MAX_BYTES,
     )?;
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
     let target_edge = target_edge.max(1);
     let image = if image.width().max(image.height()) > target_edge {
         image.thumbnail(target_edge, target_edge)
     } else {
         image
     };
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
     let rgba = image.into_rgba8();
     let (width, height) = (rgba.width() as usize, rgba.height() as usize);
     if width == 0 || height == 0 {
@@ -2383,7 +2462,7 @@ mod tests {
                     Block::paragraph("After the picture."),
                 ],
             }],
-            images: std::iter::once(("pic".to_string(), png)).collect(),
+            images: std::iter::once(("pic".to_string(), png.into())).collect(),
             ..Default::default()
         };
         let book_id = store.upsert_book(&doc).unwrap();
@@ -2476,6 +2555,17 @@ mod tests {
 
         let natural = decode_inline_image(&png, 1_000).expect("decode");
         assert_eq!((natural.width, natural.height), (400, 200));
+    }
+
+    #[test]
+    fn cancelled_background_decode_returns_nothing() {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(40, 20, image::Rgba([10, 20, 30, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        let cancelled = AtomicBool::new(true);
+        assert!(decode_inline_image_cancellable(&png, 200, &cancelled).is_none());
     }
 
     #[test]

@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 
 use crate::model::{Document, Format};
 
-const CACHE_VERSION: u32 = 6;
+const CACHE_VERSION: u32 = 7;
 const MAX_SOURCE_FILE_SIZE: u64 = 512 * 1024 * 1024;
 
 /// Upper bound for a single decompressed archive entry. Books are text, and
@@ -94,7 +94,11 @@ pub fn load_document(path: &Path) -> Result<Document> {
     doc.invalidate_char_count_cache();
 
     // A cover can be large; keep a single well-sized PNG for the library.
-    doc.cover = doc.cover.take().and_then(|bytes| normalize_cover(&bytes));
+    doc.cover = doc
+        .cover
+        .take()
+        .and_then(|bytes| normalize_cover(&bytes))
+        .map(std::sync::Arc::from);
 
     let _ = save_cached(&cache_key, &doc);
     Ok(doc)
