@@ -7,8 +7,8 @@ Folio aims to feel calm and quick: open a book, read, and forget about the
 chrome around the page. It keeps your progress automatically, remembers what
 you highlighted, and gives you a quiet library to browse when you are done.
 
-> Status: early but usable. EPUB, PDF text, FB2, TXT, HTML and Markdown can be
-> imported and read.
+> Status: EPUB, PDF text, FB2, TXT, HTML and Markdown can be imported and read.
+> Tested on Windows 10.
 
 ## Features
 
