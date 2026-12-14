@@ -612,12 +612,19 @@ impl FolioApp {
             return;
         };
         let title = truncate(&reader.doc.title, 46);
-        let chapter = truncate(reader.chapter_title(reader.chapter), 44);
         let page = reader.current_page();
+        let is_pdf = reader.doc.is_pdf();
+        let chapter = if is_pdf {
+            // The page indicator on the right already says "Page N of M".
+            String::new()
+        } else {
+            truncate(reader.chapter_title(reader.chapter), 44)
+        };
         let total = reader.total_pages();
         let percent = reader.progress();
         let mode = self.settings.reading_mode;
         let sidebar = self.settings.sidebar_open;
+        let pdf_zoom = reader.pdf_zoom_percent();
 
         let mut back = false;
         let mut search = false;
@@ -627,6 +634,8 @@ impl FolioApp {
         let mut toggle_mode = false;
         let mut toggle_columns = false;
         let mut font_delta = 0.0;
+        let mut zoom_delta = 0.0;
+        let mut fit_page = false;
 
         egui::Panel::top("folio-reader-top")
             .frame(
@@ -675,35 +684,57 @@ impl FolioApp {
                                 ui.close();
                             }
                             ui.separator();
-                            if ui
-                                .button(match mode {
-                                    ReadingMode::Paged => "Scroll mode",
-                                    ReadingMode::Scroll => "Paged mode",
-                                })
-                                .clicked()
-                            {
-                                toggle_mode = true;
-                                ui.close();
-                            }
-                            if ui
-                                .button(match self.settings.columns {
-                                    Columns::Double => "Paged: one page",
-                                    Columns::Single => "Paged: two pages",
-                                })
-                                .clicked()
-                            {
-                                toggle_columns = true;
-                                ui.close();
-                            }
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                if ui.button("A−").clicked() {
-                                    font_delta = -1.0;
+                            if is_pdf {
+                                if let Some(zoom) = pdf_zoom {
+                                    ui.label(
+                                        RichText::new(format!("Zoom {zoom:.0}%"))
+                                            .size(10.5)
+                                            .color(palette.faint),
+                                    );
                                 }
-                                if ui.button("A+").clicked() {
-                                    font_delta = 1.0;
+                                ui.horizontal(|ui| {
+                                    if ui.button("Zoom −").clicked() {
+                                        zoom_delta = -1.0;
+                                    }
+                                    if ui.button("Zoom +").clicked() {
+                                        zoom_delta = 1.0;
+                                    }
+                                });
+                                if ui.button("Fit page").clicked() {
+                                    fit_page = true;
+                                    ui.close();
                                 }
-                            });
+                            } else {
+                                if ui
+                                    .button(match mode {
+                                        ReadingMode::Paged => "Scroll mode",
+                                        ReadingMode::Scroll => "Paged mode",
+                                    })
+                                    .clicked()
+                                {
+                                    toggle_mode = true;
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(match self.settings.columns {
+                                        Columns::Double => "Paged: one page",
+                                        Columns::Single => "Paged: two pages",
+                                    })
+                                    .clicked()
+                                {
+                                    toggle_columns = true;
+                                    ui.close();
+                                }
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    if ui.button("A−").clicked() {
+                                        font_delta = -1.0;
+                                    }
+                                    if ui.button("A+").clicked() {
+                                        font_delta = 1.0;
+                                    }
+                                });
+                            }
                             ui.separator();
                             if ui.button("Settings").clicked() {
                                 settings = true;
@@ -712,9 +743,12 @@ impl FolioApp {
                         });
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new(format!("{page} / {total}  ·  {:.0}%", percent * 100.0))
-                                .size(10.5)
-                                .color(palette.faint),
+                            RichText::new(format!(
+                                "Page {page} of {total}  ·  {:.0}%",
+                                percent * 100.0
+                            ))
+                            .size(10.5)
+                            .color(palette.faint),
                         );
                     });
                 });
@@ -741,6 +775,18 @@ impl FolioApp {
         }
         if font_delta != 0.0 {
             self.settings.font_size = (self.settings.font_size + font_delta).clamp(12.0, 36.0);
+        }
+        if zoom_delta != 0.0
+            && let Some(reader) = &mut self.reader
+        {
+            if zoom_delta > 0.0 {
+                reader.pdf_zoom_in();
+            } else {
+                reader.pdf_zoom_out();
+            }
+        }
+        if fit_page && let Some(reader) = &mut self.reader {
+            reader.pdf_fit_page();
         }
         if search && let Some(reader) = &mut self.reader {
             reader.search.open = true;
@@ -800,39 +846,61 @@ impl FolioApp {
 
         match self.sidebar_tab {
             SidebarTab::Contents => {
-                let chapters: Vec<(usize, String, bool)> = reader
-                    .doc
-                    .chapters
-                    .iter()
-                    .enumerate()
-                    .map(|(index, chapter)| {
-                        (
-                            index,
-                            if chapter.title.trim().is_empty() {
-                                format!("Chapter {}", index + 1)
-                            } else {
-                                chapter.title.clone()
-                            },
-                            index == reader.chapter,
-                        )
-                    })
-                    .collect();
-                let mut goto = None;
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for (index, title, current) in &chapters {
-                            let response = ui.selectable_label(
-                                *current,
-                                RichText::new(truncate(title, 46)).size(13.0),
-                            );
-                            if response.clicked() {
-                                goto = Some(*index);
+                if let Some(pages) = reader.doc.pdf.as_ref().map(|pdf| pdf.page_count) {
+                    let current = reader.chapter;
+                    let row_height = ui.text_style_height(&egui::TextStyle::Button) + 8.0;
+                    let mut goto = None;
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_height, pages, |ui, range| {
+                            for index in range {
+                                let response = ui.selectable_label(
+                                    index == current,
+                                    RichText::new(format!("Page {}", index + 1)).size(13.0),
+                                );
+                                if response.clicked() {
+                                    goto = Some(index);
+                                }
                             }
-                        }
-                    });
-                if let Some(index) = goto {
-                    reader.go_to(Locator::new(index, 0, 0));
+                        });
+                    if let Some(index) = goto {
+                        reader.go_to_page(index as i64 + 1);
+                    }
+                } else {
+                    let chapters: Vec<(usize, String, bool)> = reader
+                        .doc
+                        .chapters
+                        .iter()
+                        .enumerate()
+                        .map(|(index, chapter)| {
+                            (
+                                index,
+                                if chapter.title.trim().is_empty() {
+                                    format!("Chapter {}", index + 1)
+                                } else {
+                                    chapter.title.clone()
+                                },
+                                index == reader.chapter,
+                            )
+                        })
+                        .collect();
+                    let mut goto = None;
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (index, title, current) in &chapters {
+                                let response = ui.selectable_label(
+                                    *current,
+                                    RichText::new(truncate(title, 46)).size(13.0),
+                                );
+                                if response.clicked() {
+                                    goto = Some(*index);
+                                }
+                            }
+                        });
+                    if let Some(index) = goto {
+                        reader.go_to(Locator::new(index, 0, 0));
+                    }
                 }
             }
             SidebarTab::Bookmarks => {
@@ -1184,7 +1252,7 @@ impl FolioApp {
                                     let book_id = self.books[*index].id;
                                     let estimated_card = Rect::from_min_size(
                                         ui.cursor().min,
-                                        Vec2::new(card_width, card_width * 1.9),
+                                        Vec2::new(card_width, card_width * 2.0),
                                     );
                                     if ui.is_rect_visible(estimated_card) {
                                         self.ensure_cover(ui.ctx(), book_id);
@@ -2503,38 +2571,50 @@ fn book_card(
         });
     let inner = frame.show(ui, |ui| {
         ui.set_width(width);
-        let cover_height = width * 1.35;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, cover_height), Sense::hover());
-        paint_cover(ui, rect, book, cover, palette);
-        ui.add_space(9.0);
-        let title = ui.add(
-            egui::Label::new(
-                RichText::new(truncate(&book.title, 44))
-                    .size(13.5)
-                    .strong()
-                    .color(palette.text),
-            )
-            .wrap(),
-        );
-        title.on_hover_text(&book.title);
-        ui.label(
-            RichText::new(truncate(&book.author, 38))
-                .size(11.0)
-                .color(palette.muted),
-        );
-        ui.add_space(6.0);
-        progress_bar(ui, book.percent(), *palette, width - 20.0);
-        ui.add_space(2.0);
-        let caption = if book.percent() > 0.0 {
-            format!("{:.0}% · page {}", book.percent() * 100.0, book.page())
-        } else {
-            format!(
-                "{} · {}",
-                book.format,
-                format_bytes(book.total_chars as u64)
-            )
-        };
-        ui.label(RichText::new(caption).size(10.0).color(palette.faint));
+        // The frame inherits the parent's layout, and the library row uses a
+        // horizontal (wrapping) layout. Without an explicit vertical layout the
+        // cover and captions would be placed side by side, which made cards
+        // explode in size. Every card gets exactly the same structure, so equal
+        // height follows from single-line, ellipsized text.
+        ui.vertical(|ui| {
+            ui.set_width(width);
+            let cover_height = width * 1.35;
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, cover_height), Sense::hover());
+            paint_cover(ui, rect, book, cover, palette);
+            ui.add_space(9.0);
+            let title = ui.add(
+                egui::Label::new(
+                    RichText::new(&book.title)
+                        .size(13.5)
+                        .strong()
+                        .color(palette.text),
+                )
+                .truncate(),
+            );
+            title.on_hover_text(&book.title);
+            let author = ui.add(
+                egui::Label::new(RichText::new(&book.author).size(11.0).color(palette.muted))
+                    .truncate(),
+            );
+            author.on_hover_text(&book.author);
+            ui.add_space(6.0);
+            progress_bar(ui, book.percent(), *palette, width);
+            ui.add_space(2.0);
+            let total_pages = book.page_estimate.max(book.page());
+            let caption = if book.percent() > 0.0 {
+                format!(
+                    "{:.0}% · page {} of {}",
+                    book.percent() * 100.0,
+                    book.page(),
+                    total_pages
+                )
+            } else {
+                format!("{} · page {} of {}", book.format, book.page(), total_pages)
+            };
+            ui.add(
+                egui::Label::new(RichText::new(caption).size(10.0).color(palette.faint)).truncate(),
+            );
+        });
     });
     let response = ui
         .interact(
