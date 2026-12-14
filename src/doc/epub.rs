@@ -124,6 +124,7 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
         author: package.creator.join(", "),
         language: package.language.clone(),
         chapters: Vec::new(),
+        pdf: None,
         cover: None,
         images: Default::default(),
         notes: Default::default(),

@@ -159,6 +159,26 @@ pub struct Chapter {
     pub blocks: Vec<Block>,
 }
 
+/// Page geometry for a PDF document. PDFs are shown as rendered pages rather
+/// than reflowed text, so each chapter maps to one page and the page count is
+/// authoritative for progress and navigation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PdfInfo {
+    pub page_count: usize,
+    /// Rotated page dimensions in PDF points, one per page.
+    pub page_sizes: Vec<(f32, f32)>,
+}
+
+impl PdfInfo {
+    pub fn page_size(&self, page: usize) -> (f32, f32) {
+        self.page_sizes
+            .get(page)
+            .copied()
+            .filter(|&(w, h)| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0)
+            .unwrap_or((595.0, 842.0))
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Document {
     pub format: Format,
@@ -166,6 +186,9 @@ pub struct Document {
     pub author: String,
     pub language: String,
     pub chapters: Vec<Chapter>,
+    /// Present when this document is a PDF rendered page by page.
+    #[serde(default)]
+    pub pdf: Option<PdfInfo>,
     /// Normalized PNG cover bytes, if the source had one.
     pub cover: Option<Arc<[u8]>>,
     /// Inline illustrations keyed by the id/href used in the source document.
@@ -198,6 +221,10 @@ pub struct DocumentCharIndex {
 }
 
 impl Document {
+    pub fn is_pdf(&self) -> bool {
+        self.pdf.is_some()
+    }
+
     fn char_index(&self) -> &DocumentCharIndex {
         self.char_count_cache.get_or_init(|| {
             let mut index = DocumentCharIndex {
@@ -268,8 +295,13 @@ impl Document {
         chars + locator.offset.min(lengths[block_index])
     }
 
-    /// Global progress as a value in `0.0..=1.0`.
+    /// Global progress as a value in `0.0..=1.0`. PDFs advance by page.
     pub fn progress(&self, locator: Locator) -> f32 {
+        if let Some(pdf) = &self.pdf {
+            let pages = pdf.page_count.max(1);
+            let page = locator.chapter.min(pages - 1);
+            return ((page + 1) as f32 / pages as f32).clamp(0.0, 1.0);
+        }
         if self.chapters.is_empty() {
             return 0.0;
         }
@@ -279,12 +311,19 @@ impl Document {
 
     /// Convert a locator into a whole-book page estimate (1-based).
     pub fn estimated_page(&self, locator: Locator) -> i64 {
+        if let Some(pdf) = &self.pdf {
+            let pages = pdf.page_count.max(1);
+            return locator.chapter.min(pages - 1) as i64 + 1;
+        }
         let chars = self.locator_char_offset(locator) as f64;
         let page = chars / CHARS_PER_PAGE_ESTIMATE;
         page.floor() as i64 + 1
     }
 
     pub fn estimated_pages(&self) -> i64 {
+        if let Some(pdf) = &self.pdf {
+            return pdf.page_count.max(1) as i64;
+        }
         (self.total_chars() as f64 / CHARS_PER_PAGE_ESTIMATE)
             .ceil()
             .max(1.0) as i64
@@ -512,6 +551,27 @@ mod tests {
         assert_eq!(doc.estimated_page(Locator::new(1, 0, 0)), 3);
         assert_eq!(doc.estimated_page(Locator::new(1, 1, 699)), 4);
         assert_eq!(doc.estimated_page(Locator::new(1, 3, 0)), 5);
+    }
+
+    #[test]
+    fn pdf_pages_drive_page_numbers_and_progress() {
+        let doc = Document {
+            format: Format::Pdf,
+            chapters: (0..10).map(|_| Chapter::default()).collect(),
+            pdf: Some(PdfInfo {
+                page_count: 10,
+                page_sizes: vec![(595.0, 842.0); 10],
+            }),
+            ..Default::default()
+        };
+        assert!(doc.is_pdf());
+        assert_eq!(doc.estimated_pages(), 10);
+        assert_eq!(doc.estimated_page(Locator::new(0, 0, 0)), 1);
+        assert_eq!(doc.estimated_page(Locator::new(3, 0, 0)), 4);
+        assert_eq!(doc.estimated_page(Locator::new(999, 0, 0)), 10);
+        assert!((doc.progress(Locator::new(0, 0, 0)) - 0.1).abs() < 1e-6);
+        assert!((doc.progress(Locator::new(4, 0, 0)) - 0.5).abs() < 1e-6);
+        assert!((doc.progress(Locator::new(9, 0, 0)) - 1.0).abs() < 1e-6);
     }
 
     #[test]

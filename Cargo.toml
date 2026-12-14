@@ -2,7 +2,7 @@
 name = "folio"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.92"
 description = "A fast, minimal e-book reader built with Rust and wgpu"
 license = "MIT"
 repository = "https://github.com/yaMailzyy/Folio"
@@ -27,6 +27,7 @@ ego-tree = "0.11"
 egui = "0.38"
 encoding_rs = "0.8"
 env_logger = "0.11"
+hayro = { version = "0.10", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
 image = { version = "0.25", default-features = false, features = [
     "png",
     "jpeg",

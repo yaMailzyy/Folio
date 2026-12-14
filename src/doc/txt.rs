@@ -72,6 +72,7 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
         author: String::new(),
         language: String::new(),
         chapters,
+        pdf: None,
         cover: None,
         images: Default::default(),
         notes: Default::default(),

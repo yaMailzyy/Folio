@@ -30,6 +30,7 @@ pub fn parse_document_file(bytes: &[u8], path: &Path) -> Result<Document> {
         author: String::new(),
         language: String::new(),
         chapters: vec![Chapter { title, blocks }],
+        pdf: None,
         cover: None,
         images: Default::default(),
         notes: Default::default(),

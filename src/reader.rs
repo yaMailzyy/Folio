@@ -14,6 +14,7 @@ use egui::{
     Align2, Color32, FontFamily, FontId, Id, Key, Order, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
 
+use crate::doc::pdf::{self as pdfdoc, Pdf, RenderedPage};
 use crate::fonts::Families;
 use crate::model::{Block, BlockKind, CHARS_PER_PAGE_ESTIMATE, Document, InlineStyle, Locator};
 use crate::store::{Bookmark, Highlight, NewHighlight, Store};
@@ -76,6 +77,78 @@ struct ImageJob {
     receiver: Receiver<Option<DecodedImage>>,
     cancel: Arc<AtomicBool>,
 }
+
+/// Background loading of the PDF file, kept separate from the parsed document
+/// cache: page pixels are rendered from the source file on demand.
+enum PdfSource {
+    Loading(Receiver<std::result::Result<Arc<Pdf>, String>>),
+    Ready(Arc<Pdf>),
+    Failed(String),
+}
+
+/// A rendered page kept as a GPU texture, together with the pixel size it was
+/// rendered at so the reader knows whether zooming needs a sharper render.
+struct PdfTexture {
+    pixel_width: u32,
+    texture: egui::TextureHandle,
+}
+
+/// One page render in flight. Only the current page (or a near neighbour) is
+/// rendered at a time; changing the page or the zoom cancels stale work.
+struct PdfRenderJob {
+    page: usize,
+    target_width: u32,
+    receiver: Receiver<Option<RenderedPage>>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct PdfState {
+    source: PdfSource,
+    textures: HashMap<usize, PdfTexture>,
+    job: Option<PdfRenderJob>,
+    /// Cancelled jobs whose workers may still be finishing a render. Keeping
+    /// their receivers lets us wait for them before starting new work so fast
+    /// page turns or zooms cannot pile up threads.
+    retired_jobs: Vec<Receiver<Option<RenderedPage>>>,
+    zoom: f32,
+    pan: Vec2,
+    error: Option<String>,
+    /// The page and target width that failed, so a broken page does not retry
+    /// on every frame. A zoom change gives it another chance.
+    error_page: Option<(usize, u32)>,
+}
+
+impl PdfState {
+    fn new(path: &std::path::Path) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        let path = path.to_path_buf();
+        std::thread::Builder::new()
+            .name("folio-pdf-load".into())
+            .spawn(move || {
+                let _ = sender.send(pdfdoc::open(&path));
+            })
+            .ok();
+        Self {
+            source: PdfSource::Loading(receiver),
+            textures: HashMap::new(),
+            job: None,
+            retired_jobs: Vec::new(),
+            zoom: PDF_ZOOM_MIN,
+            pan: Vec2::ZERO,
+            error: None,
+            error_page: None,
+        }
+    }
+}
+
+/// Longest edge of a rendered PDF page texture.
+const PDF_RENDER_MAX_EDGE: u32 = 4096;
+/// Memory budget for one rendered PDF page (RGBA8).
+const PDF_RENDER_MAX_PIXELS: u64 = 8_000_000;
+const PDF_ZOOM_MIN: f32 = 1.0;
+const PDF_ZOOM_MAX: f32 = 6.0;
+/// At most this many rendered pages stay in GPU memory.
+const PDF_MAX_TEXTURES: usize = 3;
 
 /// Longest edge of an inline illustration texture. A page column is at most
 /// about 1000 points wide, so 1600 pixels stays sharp on HiDPI screens while
@@ -186,6 +259,8 @@ pub struct Reader {
     /// Images requested or painted during the current frame; used to drop
     /// textures that scrolled away.
     visible_images: HashSet<String>,
+    /// Page rendering state for PDF documents.
+    pdf: Option<PdfState>,
 }
 
 impl Reader {
@@ -208,6 +283,7 @@ impl Reader {
         let popup_rgb = hex_to_color(&popup_hex)
             .map(|color| [color.r(), color.g(), color.b()])
             .unwrap_or([246, 211, 101]);
+        let pdf = doc.is_pdf().then(|| PdfState::new(&doc.source_path));
         Self {
             doc,
             book_id,
@@ -250,6 +326,7 @@ impl Reader {
             image_dims: HashMap::new(),
             image_jobs: HashMap::new(),
             visible_images: HashSet::new(),
+            pdf,
         }
     }
 
@@ -307,9 +384,19 @@ impl Reader {
         self.anim_dir = 1.0;
         self.dirty = true;
         self.last_activity = now_ts();
+        if self.doc.is_pdf()
+            && let Some(state) = &mut self.pdf
+        {
+            state.pan = Vec2::ZERO;
+        }
     }
 
     pub fn go_to_page(&mut self, page: i64) {
+        if self.doc.is_pdf() {
+            let chapter = (page.max(1) - 1) as usize;
+            self.go_to(Locator::new(chapter, 0, 0));
+            return;
+        }
         let chars = (page.max(1) as f64 - 1.0) * CHARS_PER_PAGE_ESTIMATE;
         let locator = self.doc.find_chapter_by_offset(chars as usize);
         self.go_to(locator);
@@ -318,6 +405,8 @@ impl Reader {
     pub fn next_chapter(&mut self) {
         if self.chapter + 1 < self.doc.chapters.len() {
             self.go_to(Locator::new(self.chapter + 1, 0, 0));
+        } else if self.doc.is_pdf() {
+            self.set_notice("You have reached the last page");
         } else {
             self.set_notice("You have reached the end");
         }
@@ -326,6 +415,8 @@ impl Reader {
     pub fn previous_chapter(&mut self) {
         if self.chapter > 0 {
             self.go_to(Locator::new(self.chapter - 1, 0, 0));
+        } else if self.doc.is_pdf() {
+            self.set_notice("This is the first page");
         } else {
             self.set_notice("This is the first chapter");
         }
@@ -349,6 +440,11 @@ impl Reader {
         self.popup = None;
         self.dirty = true;
         self.last_activity = now_ts();
+        if self.doc.is_pdf()
+            && let Some(state) = &mut self.pdf
+        {
+            state.pan = Vec2::ZERO;
+        }
     }
 
     pub fn run_search(&mut self) {
@@ -373,7 +469,9 @@ impl Reader {
                         chapter: ci,
                         block: bi,
                         offset: char_offset,
-                        chapter_title: if chapter.title.is_empty() {
+                        chapter_title: if self.doc.is_pdf() {
+                            format!("Page {}", ci + 1)
+                        } else if chapter.title.is_empty() {
                             format!("Chapter {}", ci + 1)
                         } else {
                             chapter.title.clone()
@@ -541,15 +639,19 @@ impl Reader {
         }
 
         self.color_limit = settings.color_history_limit();
-        match self.mode {
-            ReadingMode::Paged => {
-                self.show_paged(ui, settings, families, palette, &ctx, available);
+        if self.doc.is_pdf() {
+            self.show_pdf(ui, settings, palette, &ctx, available);
+        } else {
+            match self.mode {
+                ReadingMode::Paged => {
+                    self.show_paged(ui, settings, families, palette, &ctx, available);
+                }
+                ReadingMode::Scroll => {
+                    self.show_scroll(ui, settings, families, palette, &ctx, available);
+                }
             }
-            ReadingMode::Scroll => {
-                self.show_scroll(ui, settings, families, palette, &ctx, available);
-            }
+            self.retain_visible_images();
         }
-        self.retain_visible_images();
 
         if let Some((text, _)) = &self.notice {
             let pos = Pos2::new(available.center().x, available.top() + 10.0);
@@ -862,6 +964,435 @@ impl Reader {
             self.next_chapter();
             ctx.request_repaint();
         }
+    }
+
+    /// PDF page view: one rasterized page at a time, with fit-page zoom and
+    /// panning when the page is larger than the window.
+    fn show_pdf(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &Settings,
+        palette: &Palette,
+        ctx: &egui::Context,
+        area: Rect,
+    ) {
+        self.poll_pdf_jobs(ctx);
+        let Some(info) = self.doc.pdf.clone() else {
+            return;
+        };
+        let page = self.chapter.min(info.page_count.saturating_sub(1));
+        self.chapter = page;
+        self.pending_locator = Some(Locator::new(page, 0, 0));
+        self.columns = 1;
+        self.viewport_height = area.height();
+
+        let margin = (settings.page_padding * 0.35).clamp(10.0, 36.0);
+        let viewport = Rect::from_min_max(
+            Pos2::new(area.left() + margin, area.top() + margin * 0.6),
+            Pos2::new(area.right() - margin, area.bottom() - margin * 0.7),
+        );
+        if viewport.width() < 80.0 || viewport.height() < 80.0 {
+            return;
+        }
+
+        let (page_width, page_height) = info.page_size(page);
+        let fit_scale = (viewport.width() / page_width)
+            .min(viewport.height() / page_height)
+            .max(0.0001);
+        let pointer_scale = ctx.pixels_per_point();
+
+        // Dragging pans a zoomed page. It is clamped after input handling so a
+        // drag cannot push the page completely out of view.
+        let response = ui.interact(
+            area,
+            ui.scope_id().with(("folio-pdf-page", page)),
+            Sense::click_and_drag(),
+        );
+        if response.dragged() {
+            let delta = response.drag_delta();
+            if let Some(state) = &mut self.pdf {
+                state.pan += delta;
+            }
+            self.last_activity = now_ts();
+        }
+
+        let mut turn = 0;
+        let hovered = ctx
+            .input(|input| input.pointer.hover_pos())
+            .is_some_and(|pos| area.contains(pos));
+        if hovered {
+            // egui turns Ctrl/⌘ + wheel into a zoom factor and zeroes the scroll
+            // delta, so this is the only reliable way to see the gesture.
+            let (dx, dy, zoom_delta, now) = ctx.input(|input| {
+                (
+                    input.smooth_scroll_delta.x,
+                    input.smooth_scroll_delta.y,
+                    input.zoom_delta(),
+                    input.time,
+                )
+            });
+            if (zoom_delta - 1.0).abs() > 0.0001 {
+                self.zoom_pdf_by(zoom_delta);
+                self.wheel_accum = 0.0;
+                self.last_wheel_turn = now;
+            } else {
+                let zoom = self
+                    .pdf
+                    .as_ref()
+                    .map(|state| state.zoom)
+                    .unwrap_or(PDF_ZOOM_MIN);
+                let display = Vec2::new(
+                    page_width * fit_scale * zoom,
+                    page_height * fit_scale * zoom,
+                );
+                let overflow_x = (display.x - viewport.width()).max(0.0);
+                let overflow_y = (display.y - viewport.height()).max(0.0);
+                if overflow_x > 0.5 || overflow_y > 0.5 {
+                    if dx != 0.0 || dy != 0.0 {
+                        if let Some(state) = &mut self.pdf {
+                            state.pan += Vec2::new(dx, dy);
+                        }
+                        self.last_activity = now_ts();
+                    }
+                    self.wheel_accum = 0.0;
+                } else {
+                    self.wheel_accum += dy;
+                    if self.wheel_accum.abs() >= 30.0 && now - self.last_wheel_turn > 0.10 {
+                        turn = if self.wheel_accum < 0.0 { 1 } else { -1 };
+                        self.wheel_accum = 0.0;
+                        self.last_wheel_turn = now;
+                    }
+                }
+            }
+        } else {
+            self.wheel_accum = 0.0;
+        }
+
+        if turn == 0
+            && response.clicked()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let relative = (pos.x - area.left()) / area.width().max(1.0);
+            if relative < 0.22 {
+                turn = -1;
+            } else if relative > 0.78 {
+                turn = 1;
+            }
+        }
+
+        // Read the state again because wheel zooming or panning may have
+        // changed it, then clamp the page so its edges cannot leave a gap.
+        let (zoom, pan) = self
+            .pdf
+            .as_ref()
+            .map(|state| (state.zoom, state.pan))
+            .unwrap_or((PDF_ZOOM_MIN, Vec2::ZERO));
+        let display_scale = fit_scale * zoom;
+        let display_size = Vec2::new(page_width * display_scale, page_height * display_scale);
+        let limit = Vec2::new(
+            ((display_size.x - viewport.width()) * 0.5).max(0.0),
+            ((display_size.y - viewport.height()) * 0.5).max(0.0),
+        );
+        let pan = Vec2::new(
+            pan.x.clamp(-limit.x, limit.x),
+            pan.y.clamp(-limit.y, limit.y),
+        );
+        if let Some(state) = &mut self.pdf {
+            state.pan = pan;
+        }
+
+        let (target_width, target_height) =
+            pdf_render_target(page_width, page_height, display_scale, pointer_scale);
+        self.request_pdf_render(ctx, page, target_width, target_height);
+
+        let texture = self
+            .pdf
+            .as_ref()
+            .and_then(|state| state.textures.get(&page))
+            .map(|texture| texture.texture.id());
+        let loading = self
+            .pdf
+            .as_ref()
+            .is_some_and(|state| matches!(state.source, PdfSource::Loading(_)));
+        let source_error = self.pdf.as_ref().and_then(|state| match &state.source {
+            PdfSource::Failed(error) => Some(error.clone()),
+            _ => None,
+        });
+        let render_error = self.pdf.as_ref().and_then(|state| state.error.clone());
+        let rendering = self.pdf.as_ref().is_some_and(|state| state.job.is_some());
+
+        let painter = ui.painter().with_clip_rect(viewport);
+        let page_rect = Rect::from_center_size(viewport.center() + pan, display_size);
+        painter.rect_filled(page_rect.expand(2.0), 3.0, palette.shadow);
+        painter.rect_filled(page_rect, 2.0, Color32::WHITE);
+        if let Some(id) = texture {
+            painter.image(
+                id,
+                page_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            let fallback = if loading {
+                "Loading PDF…"
+            } else if rendering {
+                "Rendering page…"
+            } else {
+                "Preparing page…"
+            };
+            let message = source_error
+                .as_deref()
+                .or(render_error.as_deref())
+                .unwrap_or(fallback);
+            painter.text(
+                viewport.center(),
+                Align2::CENTER_CENTER,
+                crate::util::truncate(message, 70),
+                FontId::new(12.5, FontFamily::Proportional),
+                palette.muted,
+            );
+        }
+
+        if turn != 0 {
+            self.turn_page(turn);
+            ctx.request_repaint();
+        }
+    }
+
+    /// Upload finished PDF renders and keep only a few page textures around.
+    fn poll_pdf_jobs(&mut self, ctx: &egui::Context) {
+        let current = self.chapter;
+        let Some(state) = &mut self.pdf else {
+            return;
+        };
+
+        let mut loaded = None;
+        if let PdfSource::Loading(receiver) = &state.source {
+            match receiver.try_recv() {
+                Ok(result) => loaded = Some(result),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    loaded = Some(Err("Could not open this PDF".to_string()));
+                }
+            }
+        }
+        if let Some(result) = loaded {
+            match result {
+                Ok(pdf) => state.source = PdfSource::Ready(pdf),
+                Err(error) => {
+                    state.error = Some(error.clone());
+                    state.source = PdfSource::Failed(error);
+                }
+            }
+        }
+
+        state
+            .retired_jobs
+            .retain(|receiver| matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+
+        let mut finished = None;
+        if let Some(job) = &state.job {
+            match job.receiver.try_recv() {
+                Ok(rendered) => {
+                    finished = Some((
+                        job.page,
+                        job.target_width,
+                        rendered,
+                        job.cancel.load(Ordering::Relaxed),
+                    ));
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    finished = Some((
+                        job.page,
+                        job.target_width,
+                        None,
+                        job.cancel.load(Ordering::Relaxed),
+                    ));
+                }
+            }
+        }
+        if let Some((page, target_width, rendered, cancelled)) = finished {
+            state.job = None;
+            if !cancelled {
+                match rendered {
+                    Some(rendered) => {
+                        if rendered.width > 0 && rendered.height > 0 {
+                            let image = egui::ColorImage::from_rgba_premultiplied(
+                                [rendered.width, rendered.height],
+                                &rendered.pixels,
+                            );
+                            let texture = ctx.load_texture(
+                                format!(
+                                    "folio-pdf-{}-{page}-{}x{}",
+                                    self.book_id, rendered.width, rendered.height
+                                ),
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            state.textures.insert(
+                                page,
+                                PdfTexture {
+                                    pixel_width: rendered.width as u32,
+                                    texture,
+                                },
+                            );
+                            state.error = None;
+                            state.error_page = None;
+                        }
+                    }
+                    None => {
+                        if page == current {
+                            state.error = Some("Could not render this page".to_string());
+                        }
+                        state.error_page = Some((page, target_width));
+                    }
+                }
+            }
+        }
+
+        state.textures.retain(|page, _| page.abs_diff(current) <= 1);
+        while state.textures.len() > PDF_MAX_TEXTURES {
+            if let Some((&far, _)) = state
+                .textures
+                .iter()
+                .max_by_key(|(page, _)| (*page).abs_diff(current))
+            {
+                state.textures.remove(&far);
+            }
+        }
+
+        if matches!(state.source, PdfSource::Loading(_))
+            || state.job.is_some()
+            || !state.retired_jobs.is_empty()
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        }
+    }
+
+    /// Start a render for the visible page unless an adequate texture or job
+    /// already exists. Old jobs are retired first so they can finish without
+    /// competing with the new page for CPU.
+    fn request_pdf_render(
+        &mut self,
+        ctx: &egui::Context,
+        page: usize,
+        target_width: u32,
+        target_height: u32,
+    ) {
+        let Some(state) = &mut self.pdf else {
+            return;
+        };
+        if state.error_page == Some((page, target_width)) {
+            return;
+        }
+        let pdf = match &state.source {
+            PdfSource::Ready(pdf) => Arc::clone(pdf),
+            _ => return,
+        };
+        if state
+            .textures
+            .get(&page)
+            .is_some_and(|texture| pdf_render_is_usable(texture.pixel_width, target_width))
+        {
+            return;
+        }
+        if let Some(job) = &state.job
+            && job.page == page
+            && pdf_render_is_usable(job.target_width, target_width)
+        {
+            return;
+        }
+
+        if let Some(job) = state.job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            state.retired_jobs.push(job.receiver);
+        }
+        // Let earlier renders finish first instead of piling up threads during
+        // fast page turns or repeated zoom steps.
+        if !state.retired_jobs.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            return;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (sender, receiver) = mpsc::channel();
+        let repaint = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("folio-pdf-render".into())
+            .spawn(move || {
+                let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pdfdoc::render_page(&pdf, page, target_width, target_height, &worker_cancel)
+                }))
+                .ok()
+                .flatten();
+                let _ = sender.send(rendered);
+                repaint.request_repaint();
+            })
+            .is_ok();
+        if spawned {
+            state.job = Some(PdfRenderJob {
+                page,
+                target_width,
+                receiver,
+                cancel,
+            });
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        } else {
+            let message = "Could not start the page renderer".to_string();
+            state.error = Some(message);
+            state.error_page = Some((page, target_width));
+        }
+    }
+
+    /// Scale the current PDF zoom by `factor`, clamping to the allowed range and
+    /// keeping the pan proportional so the visible part of the page stays put.
+    fn zoom_pdf_by(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let Some(state) = &mut self.pdf else {
+            return;
+        };
+        let zoom = (state.zoom * factor).clamp(PDF_ZOOM_MIN, PDF_ZOOM_MAX);
+        if (zoom - state.zoom).abs() > 0.001 {
+            let ratio = zoom / state.zoom;
+            state.pan *= ratio;
+            state.zoom = zoom;
+            state.error = None;
+            state.error_page = None;
+            self.last_activity = now_ts();
+        }
+    }
+
+    fn adjust_pdf_zoom(&mut self, direction: f32) {
+        let factor = if direction > 0.0 { 1.15 } else { 1.0 / 1.15 };
+        self.zoom_pdf_by(factor);
+    }
+
+    pub fn pdf_zoom_in(&mut self) {
+        self.adjust_pdf_zoom(1.0);
+    }
+
+    pub fn pdf_zoom_out(&mut self) {
+        self.adjust_pdf_zoom(-1.0);
+    }
+
+    pub fn pdf_fit_page(&mut self) {
+        if let Some(state) = &mut self.pdf {
+            state.zoom = PDF_ZOOM_MIN;
+            state.pan = Vec2::ZERO;
+            state.error = None;
+            state.error_page = None;
+        }
+    }
+
+    pub fn pdf_zoom_percent(&self) -> Option<f32> {
+        if !self.doc.is_pdf() {
+            return None;
+        }
+        self.pdf.as_ref().map(|state| state.zoom * 100.0)
     }
 
     /// Ease the rendered offset toward the requested target. This is what makes
@@ -1609,6 +2140,14 @@ impl Reader {
         } else if previous {
             self.previous_chapter();
             acted = true;
+        } else if self.doc.is_pdf() {
+            if down_page || down_small {
+                self.turn_page(1);
+                acted = true;
+            } else if up_page || up_small {
+                self.turn_page(-1);
+                acted = true;
+            }
         } else {
             match self.mode {
                 ReadingMode::Paged => {
@@ -1663,7 +2202,11 @@ impl Reader {
                 self.go_to(Locator::new(self.chapter + 1, 0, 0));
                 return;
             } else {
-                self.set_notice("You have reached the end");
+                self.set_notice(if self.doc.is_pdf() {
+                    "You have reached the last page"
+                } else {
+                    "You have reached the end"
+                });
                 self.page_anim = 0.0;
                 return;
             }
@@ -1673,7 +2216,11 @@ impl Reader {
             self.previous_chapter_end();
             return;
         } else {
-            self.set_notice("This is the first chapter");
+            self.set_notice(if self.doc.is_pdf() {
+                "This is the first page"
+            } else {
+                "This is the first chapter"
+            });
             self.page_anim = 0.0;
             return;
         }
@@ -1701,6 +2248,11 @@ impl Drop for Reader {
         // Decode threads outlive the receiver, so tell them to stop before the
         // reader (and its document) goes away.
         for job in self.image_jobs.values() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(pdf) = &self.pdf
+            && let Some(job) = &pdf.job
+        {
             job.cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -1860,6 +2412,37 @@ fn inline_format(
 /// Fit an image inside the given box, preserving its aspect ratio. Images are
 /// never scaled above their natural size, so small ornaments stay crisp instead
 /// of being stretched and blurred.
+/// Pixel size for a page render, bounded by both the longest edge and a total
+/// pixel budget so a large zoom cannot exhaust memory.
+fn pdf_render_target(
+    page_width: f32,
+    page_height: f32,
+    display_scale: f32,
+    pixels_per_point: f32,
+) -> (u32, u32) {
+    let page_width = page_width.max(0.01);
+    let page_height = page_height.max(0.01);
+    let max_edge_scale = PDF_RENDER_MAX_EDGE as f32 / page_width.max(page_height);
+    let max_pixel_scale = (PDF_RENDER_MAX_PIXELS as f32 / (page_width * page_height)).sqrt();
+    let scale = (display_scale * pixels_per_point)
+        .min(max_edge_scale)
+        .min(max_pixel_scale)
+        .max(0.0001);
+    // Round the pixel size down: rounding up could push the pair just over the
+    // pixel budget, and a sub-pixel difference is invisible.
+    let width = ((page_width * scale) as u32).clamp(1, PDF_RENDER_MAX_EDGE);
+    let height = ((page_height * scale) as u32).clamp(1, PDF_RENDER_MAX_EDGE);
+    (width, height)
+}
+
+/// A texture is good enough when it is close to the requested pixel width and
+/// not more than twice as large as necessary.
+fn pdf_render_is_usable(texture_width: u32, target_width: u32) -> bool {
+    let target = target_width.max(1);
+    let minimum = ((target as f32) * 0.9).floor() as u32;
+    texture_width >= minimum.max(1) && texture_width <= target.saturating_mul(2)
+}
+
 fn fit_image(pixels: (u32, u32), pixels_per_point: f32, max_width: f32, max_height: f32) -> Vec2 {
     let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
         pixels_per_point
@@ -2745,5 +3328,176 @@ mod tests {
             clean.bottom() > rect.top(),
             "the current page should stay visible"
         );
+    }
+
+    fn pdf_document(pages: usize) -> Document {
+        Document {
+            format: crate::model::Format::Pdf,
+            title: "Scan".into(),
+            chapters: (0..pages)
+                .map(|_| crate::model::Chapter::default())
+                .collect(),
+            pdf: Some(crate::model::PdfInfo {
+                page_count: pages,
+                page_sizes: vec![(200.0, 300.0); pages],
+            }),
+            source_path: Path::new("C:/books/scan.pdf").to_path_buf(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pdf_navigation_uses_real_page_numbers() {
+        let mut reader = Reader::new(
+            pdf_document(4),
+            1,
+            Locator::default(),
+            vec![],
+            vec![],
+            vec![],
+            20,
+            0,
+        );
+        assert_eq!(reader.current_page(), 1);
+        assert_eq!(reader.total_pages(), 4);
+
+        reader.turn_page(1);
+        assert_eq!(reader.chapter, 1);
+        assert_eq!(reader.current_page(), 2);
+        assert!((reader.progress() - 0.5).abs() < 1e-6);
+
+        reader.go_to_page(4);
+        assert_eq!(reader.chapter, 3);
+        assert_eq!(reader.current_page(), 4);
+        assert!((reader.progress() - 1.0).abs() < 1e-6);
+
+        reader.turn_page(1);
+        assert_eq!(reader.chapter, 3);
+        assert!(
+            reader
+                .notice
+                .as_ref()
+                .is_some_and(|(text, _)| text.contains("last page"))
+        );
+
+        reader.go_to_page(1);
+        reader.turn_page(-1);
+        assert_eq!(reader.chapter, 0);
+        assert!(
+            reader
+                .notice
+                .as_ref()
+                .is_some_and(|(text, _)| text.contains("first page"))
+        );
+    }
+
+    #[test]
+    fn pdf_ctrl_wheel_zooms_the_page() {
+        let ctx = egui::Context::default();
+        let palette = crate::theme::Palette::preset(crate::theme::ThemePreset::Paper);
+        let families = crate::fonts::Families::default();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut reader = Reader::new(
+            pdf_document(2),
+            1,
+            Locator::default(),
+            vec![],
+            vec![],
+            vec![],
+            20,
+            0,
+        );
+        let settings = Settings::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
+        let center = screen.center();
+        let frame = |reader: &mut Reader, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                reader.show(ui, &settings, &families, &palette, &store);
+            });
+            output.drop_without_applying_deltas();
+        };
+
+        frame(&mut reader, vec![egui::Event::PointerMoved(center)]);
+        let before = reader.pdf_zoom_percent().unwrap();
+        frame(
+            &mut reader,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, 5.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+            ],
+        );
+        let after = reader.pdf_zoom_percent().unwrap();
+        assert!(
+            after > before,
+            "Ctrl+wheel should zoom in ({before}% -> {after}%)"
+        );
+        // The gesture must not also turn the page.
+        assert_eq!(reader.chapter, 0);
+    }
+
+    #[test]
+    fn pdf_render_targets_stay_within_bounds() {
+        let (width, height) = pdf_render_target(595.0, 842.0, 100.0, 4.0);
+        assert!(width <= PDF_RENDER_MAX_EDGE);
+        assert!(height <= PDF_RENDER_MAX_EDGE);
+        assert!(u64::from(width) * u64::from(height) <= PDF_RENDER_MAX_PIXELS);
+
+        let (width, height) = pdf_render_target(20_000.0, 30_000.0, 1.0, 2.0);
+        assert!(width <= PDF_RENDER_MAX_EDGE);
+        assert!(height <= PDF_RENDER_MAX_EDGE);
+        assert!(u64::from(width) * u64::from(height) <= PDF_RENDER_MAX_PIXELS);
+    }
+
+    #[test]
+    fn pdf_page_loads_and_renders_in_the_reader() {
+        let path = std::env::temp_dir().join(format!(
+            "folio-pdf-test-{}-{:?}.pdf",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let bytes = pdfdoc::test_pdf(&["0.1 0.1 0.1 rg 0 0 200 300 re f"]);
+        std::fs::write(&path, &bytes).unwrap();
+        let doc = pdfdoc::parse(bytes, &path).unwrap();
+
+        let ctx = egui::Context::default();
+        let palette = crate::theme::Palette::preset(crate::theme::ThemePreset::Paper);
+        let families = crate::fonts::Families::default();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut reader = Reader::new(doc, 1, Locator::default(), vec![], vec![], vec![], 20, 0);
+        let settings = Settings::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+            ..Default::default()
+        };
+
+        let mut rendered = false;
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let output = ctx.run_ui(raw.clone(), |ui| {
+                reader.show(ui, &settings, &families, &palette, &store);
+            });
+            output.drop_without_applying_deltas();
+            if reader
+                .pdf
+                .as_ref()
+                .is_some_and(|state| state.textures.contains_key(&0))
+            {
+                rendered = true;
+                break;
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        assert!(rendered, "the PDF page should render to a texture");
     }
 }

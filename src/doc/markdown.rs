@@ -150,6 +150,7 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
             title: chapter_title,
             blocks,
         }],
+        pdf: None,
         cover: None,
         images: Default::default(),
         notes: Default::default(),

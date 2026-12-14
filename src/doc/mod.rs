@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 
 use crate::model::{Document, Format};
 
-const CACHE_VERSION: u32 = 7;
+const CACHE_VERSION: u32 = 8;
 const MAX_SOURCE_FILE_SIZE: u64 = 512 * 1024 * 1024;
 
 /// Upper bound for a single decompressed archive entry. Books are text, and
@@ -63,7 +63,9 @@ pub fn load_document(path: &Path) -> Result<Document> {
 
     let mut doc = match format {
         Format::Epub => epub::parse(&bytes, &path)?,
-        Format::Pdf => pdf::parse(&bytes, &path)?,
+        // PDF parsing hands the file bytes to the renderer, so avoid a second
+        // copy of a potentially large document.
+        Format::Pdf => pdf::parse(bytes, &path)?,
         Format::Fb2 => fb2::parse(&bytes, &path)?,
         Format::Txt => txt::parse(&bytes, &path)?,
         Format::Html => html::parse_document_file(&bytes, &path)?,
@@ -86,11 +88,13 @@ pub fn load_document(path: &Path) -> Result<Document> {
     if doc.author.trim().is_empty() {
         doc.author = "Unknown author".to_string();
     }
-    if doc.chapters.is_empty() || doc.chapters.iter().all(|c| c.blocks.is_empty()) {
-        anyhow::bail!("No readable text found in this file");
+    if doc.pdf.is_none() {
+        if doc.chapters.is_empty() || doc.chapters.iter().all(|c| c.blocks.is_empty()) {
+            anyhow::bail!("No readable text found in this file");
+        }
+        doc.chapters
+            .retain(|c| !c.blocks.is_empty() || !c.title.is_empty());
     }
-    doc.chapters
-        .retain(|c| !c.blocks.is_empty() || !c.title.is_empty());
     doc.invalidate_char_count_cache();
 
     // A cover can be large; keep a single well-sized PNG for the library.
