@@ -631,12 +631,16 @@ impl Reader {
         let slide = self.page_anim * self.page_anim * self.anim_dir * 16.0;
         let mut turn = 0;
         let mut clear = false;
+        let mut right_column_used = false;
 
         for index in 0..columns {
             let page_index = self.page + index;
             let Some(span) = layout.pages.get(page_index).copied() else {
                 break;
             };
+            if index > 0 {
+                right_column_used = true;
+            }
             let column_left = left + index as f32 * (column_width + gap);
             let rect = Rect::from_min_size(
                 Pos2::new(column_left, content.top()),
@@ -649,8 +653,27 @@ impl Reader {
                 .map(|row| row.pos.y)
                 .unwrap_or(0.0);
             let origin = Pos2::new(rect.left(), rect.top() - page_top + slide);
+            // Clicks near the window edge should still turn the page, so the
+            // interaction area reaches the reader edge instead of stopping at
+            // the text column.
+            let interaction = if columns == 1 {
+                Rect::from_min_max(
+                    Pos2::new(area.left(), rect.top()),
+                    Pos2::new(area.right(), rect.bottom()),
+                )
+            } else if index == 0 {
+                Rect::from_min_max(
+                    Pos2::new(area.left(), rect.top()),
+                    Pos2::new(content.center().x, rect.bottom()),
+                )
+            } else {
+                Rect::from_min_max(
+                    Pos2::new(content.center().x, rect.top()),
+                    Pos2::new(area.right(), rect.bottom()),
+                )
+            };
             let response = ui.interact(
-                rect,
+                interaction,
                 ui.scope_id().with(("folio-page", page_index)),
                 Sense::click_and_drag(),
             );
@@ -680,6 +703,23 @@ impl Reader {
             }
         }
 
+        // The last page of a chapter can leave the right column empty. Clicking
+        // that empty half should still advance to the next chapter.
+        if columns > 1 && !right_column_used && layout.pages.get(self.page).is_some() {
+            let zone = Rect::from_min_max(
+                Pos2::new(content.center().x, content.top()),
+                Pos2::new(area.right(), content.bottom()),
+            );
+            let response = ui.interact(
+                zone,
+                ui.scope_id().with("folio-next-column"),
+                Sense::click(),
+            );
+            if response.clicked() {
+                turn = 1;
+            }
+        }
+
         if clear {
             self.selection = None;
             self.popup = None;
@@ -689,7 +729,7 @@ impl Reader {
         // skip several pages at once, and a short cooldown keeps it calm.
         let hovered = ctx
             .input(|input| input.pointer.hover_pos())
-            .is_some_and(|pos| content.contains(pos));
+            .is_some_and(|pos| area.contains(pos));
         if hovered {
             let (delta, now) = ctx.input(|input| (input.smooth_scroll_delta.y, input.time));
             self.wheel_accum += delta;
@@ -2303,6 +2343,97 @@ mod tests {
                 .map(|row| row.char_count_including_newline().0)
                 .sum::<usize>()
         );
+    }
+
+    #[test]
+    fn edge_clicks_turn_pages_and_cross_chapter_ends() {
+        let ctx = egui::Context::default();
+        let palette = crate::theme::Palette::preset(crate::theme::ThemePreset::Paper);
+        let families = crate::fonts::Families::default();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let doc = Document {
+            chapters: vec![
+                crate::model::Chapter {
+                    title: "Short".into(),
+                    blocks: vec![Block::paragraph("Short first chapter.")],
+                },
+                crate::model::Chapter {
+                    title: "Long".into(),
+                    blocks: (0..80)
+                        .map(|index| {
+                            Block::paragraph(format!(
+                                "Paragraph {index} has enough words to wrap across several lines."
+                            ))
+                        })
+                        .collect(),
+                },
+            ],
+            source_path: "C:/books/edges.txt".into(),
+            ..Default::default()
+        };
+        let book_id = store.upsert_book(&doc).unwrap();
+        let mut reader = Reader::new(
+            doc,
+            book_id,
+            Locator::default(),
+            vec![],
+            vec![],
+            vec![],
+            20,
+            0,
+        );
+        let settings = Settings::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1_280.0, 900.0));
+
+        let frame = |reader: &mut Reader, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                reader.show(ui, &settings, &families, &palette, &store);
+            });
+            output.drop_without_applying_deltas();
+        };
+        let click = |reader: &mut Reader, x: f32| {
+            let pos = Pos2::new(x, screen.center().y);
+            frame(reader, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(
+                    reader,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::default(),
+                        },
+                    ],
+                );
+            }
+        };
+
+        frame(&mut reader, Vec::new());
+        assert_eq!(reader.columns, 2);
+        assert_eq!(reader.layout.as_ref().unwrap().pages.len(), 1);
+
+        // The first chapter has one page, so the right column is empty. A click
+        // at the very edge must still move on to the next chapter.
+        click(&mut reader, screen.right() - 2.0);
+        assert_eq!(reader.chapter, 1);
+
+        // A long chapter has a right page; the edge click advances within it.
+        click(&mut reader, screen.right() - 2.0);
+        assert_eq!(reader.chapter, 1);
+        assert!(reader.page >= 2, "the spread should advance");
+
+        // The left edge steps back and then crosses to the previous chapter.
+        click(&mut reader, screen.left() + 2.0);
+        assert_eq!(reader.page, 0);
+        click(&mut reader, screen.left() + 2.0);
+        assert_eq!(reader.chapter, 0);
     }
 
     #[test]
