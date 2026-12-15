@@ -832,7 +832,10 @@ mod tests {
             ..Default::default()
         };
         let id = store.upsert_book(&doc).unwrap();
+        // Anchor at noon so a test run just after midnight cannot split these
+        // two sessions across two calendar days.
         let now = now_ts();
+        let now = now - now.rem_euclid(86_400) + 12 * 3_600;
         // Same day, pages move backwards then forwards: the day must span 5..=20.
         store
             .add_session(id, now - 900, now - 600, 10, 5, 120)
