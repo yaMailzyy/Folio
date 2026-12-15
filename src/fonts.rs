@@ -20,6 +20,10 @@ pub struct Families {
     pub mono: FontFamily,
     pub display_name: String,
     pub serif: bool,
+    /// Why the requested font could not be used, if it failed to load.
+    pub error: Option<String>,
+    /// Extra information shown next to the typeface picker (for custom fonts).
+    pub note: Option<String>,
 }
 
 impl Default for Families {
@@ -32,6 +36,8 @@ impl Default for Families {
             mono: FontFamily::Monospace,
             display_name: "Default".into(),
             serif: false,
+            error: None,
+            note: None,
         }
     }
 }
@@ -47,15 +53,39 @@ impl Families {
     }
 }
 
+#[derive(Clone)]
 struct FontFace {
     path: PathBuf,
     index: u32,
 }
 
-pub fn install(ctx: &egui::Context, choice: FontChoice) -> Families {
-    let Some(face) = resolve(choice) else {
+pub fn install(ctx: &egui::Context, choice: FontChoice, custom: Option<&Path>) -> Families {
+    let mut error = None;
+    let resolved = if choice == FontChoice::Custom {
+        match custom.and_then(custom_faces) {
+            Some((face, name)) => Some((face, name)),
+            None => {
+                error = Some(if custom.is_some() {
+                    "The selected font file could not be loaded".to_string()
+                } else {
+                    "Choose a TrueType or OpenType file for this typeface".to_string()
+                });
+                // A broken custom font should not drop the reader to the
+                // built-in sans face; a system serif is the closest fallback.
+                resolve(FontChoice::Georgia)
+                    .map(|face| (face, FontChoice::Georgia.label().to_string()))
+            }
+        }
+    } else {
+        resolve(choice).map(|face| (face, choice.label().to_string()))
+    };
+
+    let Some((face, display_name)) = resolved else {
         ctx.set_fonts(FontDefinitions::default());
-        return Families::default();
+        return Families {
+            error,
+            ..Families::default()
+        };
     };
 
     let mut fonts = FontDefinitions::default();
@@ -79,15 +109,20 @@ pub fn install(ctx: &egui::Context, choice: FontChoice) -> Families {
     };
 
     let mut families = Families {
-        display_name: choice.label().to_string(),
+        display_name,
         serif: true,
+        error,
+        note: None,
         ..Families::default()
     };
 
     let regular_key = "folio-regular";
     if !add(regular_key, &face.regular, &mut fonts) {
         ctx.set_fonts(FontDefinitions::default());
-        return Families::default();
+        return Families {
+            error: Some("The selected font file could not be read".to_string()),
+            ..Families::default()
+        };
     }
     let register = |fonts: &mut FontDefinitions, key: &str| {
         let mut chain = vec![key.to_string()];
@@ -97,6 +132,7 @@ pub fn install(ctx: &egui::Context, choice: FontChoice) -> Families {
     register(&mut fonts, regular_key);
     families.regular = FontFamily::Name(regular_key.into());
 
+    let mut missing = Vec::new();
     if let Some(bold) = &face.bold
         && add("folio-bold", bold, &mut fonts)
     {
@@ -104,6 +140,7 @@ pub fn install(ctx: &egui::Context, choice: FontChoice) -> Families {
         families.bold = FontFamily::Name("folio-bold".into());
     } else {
         families.bold = families.regular.clone();
+        missing.push("bold");
     }
 
     if let Some(italic) = &face.italic
@@ -113,6 +150,7 @@ pub fn install(ctx: &egui::Context, choice: FontChoice) -> Families {
         families.italic = FontFamily::Name("folio-italic".into());
     } else {
         families.italic = families.regular.clone();
+        missing.push("italic");
     }
 
     if let Some(bold_italic) = &face.bold_italic
@@ -122,6 +160,14 @@ pub fn install(ctx: &egui::Context, choice: FontChoice) -> Families {
         families.bold_italic = FontFamily::Name("folio-bold-italic".into());
     } else {
         families.bold_italic = families.bold.clone();
+        missing.push("bold italic");
+    }
+
+    if choice == FontChoice::Custom && !missing.is_empty() {
+        families.note = Some(format!(
+            "No {} variant found next to this font file; that style uses another loaded face",
+            missing.join("/")
+        ));
     }
 
     ctx.set_fonts(fonts);
@@ -189,8 +235,143 @@ fn generic_serif() -> Option<FaceSet> {
     None
 }
 
+/// Load a font file chosen by the user and look for its bold and italic
+/// companions in the same directory. A downloaded family usually ships as
+/// `Family-Regular.ttf`, `Family-Bold.ttf`, `Family-Italic.ttf` and so on.
+fn custom_faces(path: &Path) -> Option<(FaceSet, String)> {
+    if !is_font_file(path) {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    let parsed = ttf_parser::Face::parse(&data, 0).ok()?;
+    let family = parsed
+        .names()
+        .into_iter()
+        .filter(|name| {
+            name.name_id == ttf_parser::name_id::TYPOGRAPHIC_FAMILY
+                || name.name_id == ttf_parser::name_id::FAMILY
+        })
+        .filter_map(|name| name.to_string())
+        .map(|name| name.trim().to_string())
+        .find(|name| !name.is_empty())
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_string)
+        })?;
+
+    let key = family_key(path);
+    let mut regular = None;
+    let mut bold = None;
+    let mut italic = None;
+    let mut bold_italic = None;
+    if let Some(dir) = path.parent()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            let candidate = entry.path();
+            if !is_font_file(&candidate) || family_key(&candidate) != key {
+                continue;
+            }
+            let face = FontFace {
+                path: candidate.clone(),
+                index: 0,
+            };
+            match style_of(&candidate) {
+                Style::Regular if regular.is_none() => regular = Some(face),
+                Style::Bold if bold.is_none() => bold = Some(face),
+                Style::Italic if italic.is_none() => italic = Some(face),
+                Style::BoldItalic if bold_italic.is_none() => bold_italic = Some(face),
+                _ => {}
+            }
+        }
+    }
+
+    // If the picked file is itself a bold or italic face, it still becomes the
+    // regular family so the text keeps the chosen look.
+    let regular = regular.unwrap_or(FontFace {
+        path: path.to_path_buf(),
+        index: 0,
+    });
+    Some((
+        FaceSet {
+            regular,
+            bold,
+            italic,
+            bold_italic,
+        },
+        family,
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Style {
+    Regular,
+    Bold,
+    Italic,
+    BoldItalic,
+}
+
+fn style_of(path: &Path) -> Style {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    let bold = stem.contains("bold")
+        || stem.contains("black")
+        || stem.contains("heavy")
+        || stem.contains("extrabold");
+    let italic = stem.contains("italic") || stem.contains("oblique");
+    match (bold, italic) {
+        (true, true) => Style::BoldItalic,
+        (true, false) => Style::Bold,
+        (false, true) => Style::Italic,
+        (false, false) => Style::Regular,
+    }
+}
+
+/// Normalized family name used to group sibling files. Style words such as
+/// `Regular` or `BoldItalic` are dropped so that every file in a family maps to
+/// the same key.
+fn family_key(path: &Path) -> String {
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return String::new();
+    };
+    stem.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .filter(|word| !is_style_word(word))
+        .collect()
+}
+
+fn is_style_word(word: &str) -> bool {
+    matches!(
+        word,
+        "regular" | "normal" | "roman" | "book" | "medium" | "light" | "thin"
+    ) || word.contains("bold")
+        || word.contains("italic")
+        || word.contains("oblique")
+        || word.contains("black")
+        || word.contains("heavy")
+}
+
+fn is_font_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                matches!(
+                    extension.to_lowercase().as_str(),
+                    "ttf" | "otf" | "ttc" | "otc"
+                )
+            })
+}
+
 fn candidate_files(choice: FontChoice) -> [[&'static str; 4]; 3] {
     match choice {
+        FontChoice::Custom => candidate_files(FontChoice::Georgia),
         FontChoice::Georgia => [
             [
                 "georgia.ttf",
@@ -356,4 +537,123 @@ fn font_dirs() -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sibling_font_files_share_a_family_key() {
+        assert_eq!(
+            family_key(Path::new("Literata-Regular.ttf")),
+            family_key(Path::new("Literata-BoldItalic.ttf"))
+        );
+        assert_eq!(
+            family_key(Path::new("Literata Bold Italic.otf")),
+            "literata"
+        );
+        assert_eq!(
+            family_key(Path::new("Bitter_36pt-Regular.ttf")),
+            family_key(Path::new("Bitter_36pt-Bold.otf"))
+        );
+        assert_ne!(
+            family_key(Path::new("Literata-Regular.ttf")),
+            family_key(Path::new("Lora-Regular.ttf"))
+        );
+    }
+
+    #[test]
+    fn styles_are_read_from_file_names() {
+        assert_eq!(style_of(Path::new("Literata-Regular.ttf")), Style::Regular);
+        assert_eq!(style_of(Path::new("Literata-Bold.ttf")), Style::Bold);
+        assert_eq!(style_of(Path::new("Literata-Italic.ttf")), Style::Italic);
+        assert_eq!(
+            style_of(Path::new("Literata-BoldItalic.ttf")),
+            Style::BoldItalic
+        );
+        assert_eq!(style_of(Path::new("Literata-Oblique.otf")), Style::Italic);
+    }
+
+    #[test]
+    fn missing_or_broken_custom_fonts_fall_back() {
+        let ctx = egui::Context::default();
+        let missing = std::env::temp_dir().join("folio-no-such-font.ttf");
+        let families = install(&ctx, FontChoice::Custom, Some(&missing));
+        assert!(families.error.is_some());
+        assert!(families.serif);
+
+        let broken = std::env::temp_dir().join("folio-broken-font.ttf");
+        std::fs::write(&broken, b"not a font").unwrap();
+        let families = install(&ctx, FontChoice::Custom, Some(&broken));
+        assert!(families.error.is_some());
+        let _ = std::fs::remove_file(&broken);
+    }
+
+    #[test]
+    fn sibling_styles_are_found_next_to_a_custom_font() {
+        let sets: [[&str; 4]; 3] = [
+            [
+                "georgia.ttf",
+                "georgiab.ttf",
+                "georgiai.ttf",
+                "georgiaz.ttf",
+            ],
+            [
+                "LiberationSerif-Regular.ttf",
+                "LiberationSerif-Bold.ttf",
+                "LiberationSerif-Italic.ttf",
+                "LiberationSerif-BoldItalic.ttf",
+            ],
+            [
+                "DejaVuSerif.ttf",
+                "DejaVuSerif-Bold.ttf",
+                "DejaVuSerif-Italic.ttf",
+                "DejaVuSerif-BoldItalic.ttf",
+            ],
+        ];
+        let Some(faces) = sets.iter().find_map(|files| {
+            files
+                .iter()
+                .map(|file| find_font(file))
+                .collect::<Option<Vec<_>>>()
+        }) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("folio-font-family-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = [
+            "Demo-Regular.ttf",
+            "Demo-Bold.ttf",
+            "Demo-Italic.ttf",
+            "Demo-BoldItalic.ttf",
+        ];
+        for (face, name) in faces.iter().zip(names) {
+            std::fs::copy(&face.path, dir.join(name)).unwrap();
+        }
+        let picked = dir.join("Demo-Regular.ttf");
+        let (loaded, family) = custom_faces(&picked).expect("the copied font should load");
+        assert!(!family.is_empty());
+        assert_eq!(loaded.regular.path, picked);
+        assert!(loaded.bold.is_some());
+        assert!(loaded.italic.is_some());
+        assert!(loaded.bold_italic.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_real_system_font_can_be_installed() {
+        let Some(face) = find_font("georgia.ttf")
+            .or_else(|| find_font("LiberationSerif-Regular.ttf"))
+            .or_else(|| find_font("DejaVuSerif.ttf"))
+        else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let families = install(&ctx, FontChoice::Custom, Some(&face.path));
+        assert!(families.error.is_none());
+        assert!(families.serif);
+        assert!(!families.display_name.is_empty());
+    }
 }

@@ -49,6 +49,10 @@ you highlighted, and gives you a quiet library to browse when you are done.
   Solarized, Forest, Cocoa, AMOLED and Custom. Any of them can be replaced by
   arbitrary colors, and typography stays adjustable: font family, size and line
   spacing.
+- **Custom fonts** — pick any `.ttf`, `.otf` or `.ttc` file in
+  **Settings → Reading → Typeface**. Bold and italic files with the same family
+  name in the same folder are detected automatically; if they are missing, that
+  style reuses the closest loaded face.
 - **Fast reopen** — parsed documents are cached on disk so a book opens almost
   instantly the second time.
 
@@ -121,7 +125,7 @@ src/
 ├── reader.rs      reader: paged/scroll layout, selection, highlights, search
 ├── model.rs       shared document model (chapters → blocks → styled runs)
 ├── theme.rs       color palettes, presets, egui style application
-├── fonts.rs       system serif/sans font discovery and families
+├── fonts.rs       system and custom font discovery, validation and families
 ├── store.rs       SQLite persistence
 ├── import.rs      background import worker and file-type detection
 ├── util.rs        small helpers (time, formatting, colors)
@@ -166,7 +170,7 @@ registering its extension in `doc::load` and `import`.
 ## Roadmap
 
 - [x] PDF page rendering
-- [ ] Custom user fonts
+- [x] Custom user fonts
 - [ ] Export/import of annotations
 - [ ] Full-text indexing across the library
 

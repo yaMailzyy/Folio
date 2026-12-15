@@ -228,10 +228,12 @@ pub enum FontChoice {
     Palatino,
     BookAntiqua,
     Sans,
+    /// A font file picked by the user, stored in `Settings::custom_font`.
+    Custom,
 }
 
 impl FontChoice {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Georgia,
         Self::Times,
         Self::Cambria,
@@ -239,6 +241,7 @@ impl FontChoice {
         Self::Palatino,
         Self::BookAntiqua,
         Self::Sans,
+        Self::Custom,
     ];
 
     pub fn label(self) -> &'static str {
@@ -250,6 +253,7 @@ impl FontChoice {
             Self::Palatino => "Palatino Linotype",
             Self::BookAntiqua => "Book Antiqua",
             Self::Sans => "Segoe UI",
+            Self::Custom => "Custom font…",
         }
     }
 
@@ -262,6 +266,7 @@ impl FontChoice {
             Self::Palatino => "palatino",
             Self::BookAntiqua => "book-antiqua",
             Self::Sans => "sans",
+            Self::Custom => "custom",
         }
     }
 
@@ -273,6 +278,7 @@ impl FontChoice {
             "palatino" => Self::Palatino,
             "book-antiqua" => Self::BookAntiqua,
             "sans" => Self::Sans,
+            "custom" => Self::Custom,
             _ => Self::Georgia,
         }
     }
@@ -358,6 +364,8 @@ pub struct Settings {
     pub font_size: f32,
     pub line_spacing: f32,
     pub font: FontChoice,
+    /// Font file used when `font` is [`FontChoice::Custom`].
+    pub custom_font: Option<PathBuf>,
     /// Paged spreads or a continuous chapter scroll.
     pub reading_mode: ReadingMode,
     /// One or two text columns in the paged view.
@@ -382,6 +390,7 @@ impl Default for Settings {
             font_size: 19.0,
             line_spacing: 1.6,
             font: FontChoice::Georgia,
+            custom_font: None,
             reading_mode: ReadingMode::Paged,
             columns: Columns::Double,
             page_width: 760.0,

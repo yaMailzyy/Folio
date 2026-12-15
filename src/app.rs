@@ -107,7 +107,7 @@ pub struct FolioApp {
 impl FolioApp {
     pub fn new(cc: &CreationContext<'_>, initial: Vec<PathBuf>) -> Self {
         let settings = Settings::load();
-        let families = fonts::install(&cc.egui_ctx, settings.font);
+        let families = fonts::install(&cc.egui_ctx, settings.font, settings.custom_font.as_deref());
         settings.apply(&cc.egui_ctx, &families);
 
         let mut errors = Vec::new();
@@ -255,8 +255,14 @@ impl FolioApp {
         }
         let color_limit_changed =
             self.applied.color_history_limit() != self.settings.color_history_limit();
-        if self.applied.font != self.settings.font {
-            self.families = fonts::install(ctx, self.settings.font);
+        if self.applied.font != self.settings.font
+            || self.applied.custom_font != self.settings.custom_font
+        {
+            self.families = fonts::install(
+                ctx,
+                self.settings.font,
+                self.settings.custom_font.as_deref(),
+            );
         }
         if self.applied.sort != self.settings.sort {
             self.sort_books();
@@ -1817,9 +1823,14 @@ impl FolioApp {
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
                                 ui.label("Typeface");
+                                let selected = if self.settings.font == FontChoice::Custom {
+                                    format!("Custom: {}", self.families.display_name)
+                                } else {
+                                    self.settings.font.label().to_string()
+                                };
                                 egui::ComboBox::from_id_salt("font-choice")
-                                    .selected_text(self.settings.font.label())
-                                    .width(180.0)
+                                    .selected_text(selected)
+                                    .width(200.0)
                                     .show_ui(ui, |ui| {
                                         for choice in FontChoice::ALL {
                                             if ui
@@ -1834,16 +1845,51 @@ impl FolioApp {
                                             }
                                         }
                                     });
-                                ui.label(
-                                    RichText::new(if self.families.serif {
-                                        "Reader serif loaded"
-                                    } else {
-                                        "Using the built-in font"
-                                    })
-                                    .size(11.0)
-                                    .color(palette.faint),
-                                );
+                                let (status, color) = if let Some(error) = &self.families.error {
+                                    (error.clone(), palette.accent)
+                                } else if self.settings.font == FontChoice::Custom {
+                                    ("Custom font loaded".to_string(), palette.faint)
+                                } else if self.families.serif {
+                                    ("Reader serif loaded".to_string(), palette.faint)
+                                } else {
+                                    ("Using the built-in font".to_string(), palette.faint)
+                                };
+                                ui.label(RichText::new(status).size(11.0).color(color));
                             });
+                            if self.settings.font == FontChoice::Custom {
+                                ui.horizontal(|ui| {
+                                    if ui.button("Choose font file…").clicked()
+                                        && let Some(path) = import::pick_font()
+                                    {
+                                        self.settings.custom_font = Some(path);
+                                        font_changed = true;
+                                    }
+                                    let name = self
+                                        .settings
+                                        .custom_font
+                                        .as_deref()
+                                        .and_then(|path| path.file_name())
+                                        .and_then(|name| name.to_str())
+                                        .unwrap_or("No file selected");
+                                    ui.label(
+                                        RichText::new(name).size(11.0).color(palette.muted),
+                                    );
+                                });
+                                if let Some(note) = &self.families.note {
+                                    ui.label(
+                                        RichText::new(note).size(10.5).color(palette.faint),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(
+                                            "Bold and italic files with the same family name \
+                                             in the same folder are used automatically.",
+                                        )
+                                        .size(10.5)
+                                        .color(palette.faint),
+                                    );
+                                }
+                            }
                             ui.add(
                                 egui::Slider::new(&mut self.settings.font_size, 12.0..=34.0)
                                     .text("Text size")
@@ -1974,7 +2020,11 @@ impl FolioApp {
             });
         if font_changed {
             let ctx = ui.ctx().clone();
-            self.families = fonts::install(&ctx, self.settings.font);
+            self.families = fonts::install(
+                &ctx,
+                self.settings.font,
+                self.settings.custom_font.as_deref(),
+            );
         }
     }
 

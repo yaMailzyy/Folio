@@ -153,6 +153,13 @@ pub fn pick_files() -> Vec<PathBuf> {
     files.unwrap_or_default()
 }
 
+pub fn pick_font() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("Fonts", &["ttf", "otf", "ttc", "otc"])
+        .add_filter("All files", &["*"])
+        .pick_file()
+}
+
 pub fn path_is_book(path: &Path) -> bool {
     path.is_file() && crate::util::supported_extension(path)
 }
