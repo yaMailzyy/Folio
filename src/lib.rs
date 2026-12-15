@@ -4,6 +4,7 @@
 //! [`model::Document`], the [`store`] persists reading state in SQLite and the
 //! [`app`] / [`reader`] views render everything on top of wgpu.
 
+pub mod annotations;
 pub mod app;
 pub mod doc;
 pub mod fonts;

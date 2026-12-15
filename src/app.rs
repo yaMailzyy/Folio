@@ -11,6 +11,7 @@ use egui::{
     RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 
+use crate::annotations;
 use crate::doc;
 use crate::fonts::{self, Families};
 use crate::import::{self, Importer};
@@ -48,6 +49,14 @@ enum SidebarTab {
 struct Toast {
     text: String,
     created: f64,
+    /// Errors stay on screen longer and can be dismissed with a click.
+    error: bool,
+}
+
+impl Toast {
+    fn lifetime(&self) -> f64 {
+        if self.error { 12.0 } else { 4.2 }
+    }
 }
 
 struct BookmarkDraft {
@@ -55,6 +64,20 @@ struct BookmarkDraft {
     page: i64,
     label: String,
     note: String,
+}
+
+/// A parsed annotations file waiting for the user to confirm that it belongs
+/// to a different book than the one currently open.
+struct PendingImport {
+    file: annotations::AnnotationFile,
+    file_name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnnotationAction {
+    ExportJson,
+    ExportMarkdown,
+    Import,
 }
 
 /// A book parse that is running on a background thread.
@@ -92,6 +115,7 @@ pub struct FolioApp {
     cache_bytes: u64,
     settings_error: Option<String>,
     bookmark_draft: Option<BookmarkDraft>,
+    pending_import: Option<PendingImport>,
     confirm_remove: Option<(i64, String)>,
     highlight_search: String,
     highlight_color: Option<String>,
@@ -142,6 +166,7 @@ impl FolioApp {
             cache_bytes: 0,
             settings_error: None,
             bookmark_draft: None,
+            pending_import: None,
             confirm_remove: None,
             highlight_search: String::new(),
             highlight_color: None,
@@ -168,6 +193,18 @@ impl FolioApp {
         self.toasts.push(Toast {
             text: text.into(),
             created: self.time,
+            error: false,
+        });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+    }
+
+    fn toast_error(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast {
+            text: text.into(),
+            created: self.time,
+            error: true,
         });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
@@ -368,6 +405,7 @@ impl FolioApp {
         }
         if escape {
             self.bookmark_draft = None;
+            self.pending_import = None;
             self.confirm_remove = None;
             if let Some(reader) = &mut self.reader {
                 reader.search.open = false;
@@ -453,6 +491,7 @@ impl FolioApp {
         self.sidebar_tab = SidebarTab::Contents;
         self.settings.sidebar_open = true;
         self.note_target = None;
+        self.pending_import = None;
         self.ensure_user_colors();
     }
 
@@ -530,6 +569,7 @@ impl FolioApp {
             self.stats_dirty = true;
         }
         self.note_target = None;
+        self.pending_import = None;
     }
 
     fn open_bookmark_draft(&mut self) {
@@ -549,6 +589,117 @@ impl FolioApp {
             label: title,
             note: String::new(),
         });
+    }
+
+    fn export_annotations(&mut self, markdown: bool) {
+        let Some(reader) = &self.reader else {
+            return;
+        };
+        if reader.bookmarks.is_empty() && reader.highlights.is_empty() {
+            self.toast("There are no annotations to export yet");
+            return;
+        }
+        let file = annotations::build(&reader.doc, &reader.bookmarks, &reader.highlights);
+        let extension = if markdown { "md" } else { "json" };
+        let name = format!(
+            "{} - annotations.{extension}",
+            annotation_file_stem(&reader.doc.title)
+        );
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_file_name(&name)
+            .add_filter(
+                if markdown {
+                    "Markdown"
+                } else {
+                    "Folio annotations"
+                },
+                &[extension],
+            )
+            .add_filter("All files", &["*"])
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension(extension);
+        }
+        let text = if markdown {
+            annotations::to_markdown(&file)
+        } else {
+            match annotations::to_json(&file) {
+                Ok(text) => text,
+                Err(error) => {
+                    self.toast_error(format!("Could not export annotations: {error}"));
+                    return;
+                }
+            }
+        };
+        match std::fs::write(&path, text) {
+            Ok(()) => self.toast(format!("Exported annotations to {}", file_name(&path))),
+            Err(error) => {
+                self.toast_error(format!("Could not write {}: {error}", file_name(&path)))
+            }
+        }
+    }
+
+    fn start_import_annotations(&mut self) {
+        if self.reader.is_none() {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Folio annotations", &["json"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        else {
+            return;
+        };
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(extension.as_str(), "md" | "markdown") {
+            self.toast_error("Markdown is export-only. Import the matching .json file instead.");
+            return;
+        }
+        let file = match annotations::read_file(&path) {
+            Ok(file) => file,
+            Err(error) => {
+                self.toast_error(format!("Could not import annotations: {error}"));
+                return;
+            }
+        };
+        let matches = self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| annotations::books_match(&reader.doc, &file));
+        if matches {
+            self.apply_import(file);
+        } else {
+            self.pending_import = Some(PendingImport {
+                file,
+                file_name: file_name(&path),
+            });
+        }
+    }
+
+    fn apply_import(&mut self, file: annotations::AnnotationFile) {
+        let Some(reader) = &self.reader else {
+            return;
+        };
+        let outcome =
+            match annotations::import_into(&self.store, reader.book_id, &reader.doc, &file) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    self.toast_error(format!("Could not import annotations: {error}"));
+                    return;
+                }
+            };
+        if let Some(reader) = &mut self.reader {
+            reader.reload_annotations(&self.store);
+            reader.set_notice("Annotations imported");
+        }
+        self.toast(annotations::summary(&outcome));
     }
 
     // ---------------------------------------------------------------- UI shell
@@ -635,6 +786,9 @@ impl FolioApp {
         let mut back = false;
         let mut search = false;
         let mut bookmark = false;
+        let mut export_json = false;
+        let mut export_markdown = false;
+        let mut import = false;
         let mut settings = false;
         let mut toggle_sidebar = false;
         let mut toggle_mode = false;
@@ -689,6 +843,21 @@ impl FolioApp {
                                 bookmark = true;
                                 ui.close();
                             }
+                            ui.menu_button("Annotations", |ui| {
+                                if ui.button("Export as JSON…").clicked() {
+                                    export_json = true;
+                                    ui.close();
+                                }
+                                if ui.button("Export as Markdown…").clicked() {
+                                    export_markdown = true;
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Import…").clicked() {
+                                    import = true;
+                                    ui.close();
+                                }
+                            });
                             ui.separator();
                             if is_pdf {
                                 if let Some(zoom) = pdf_zoom {
@@ -801,6 +970,15 @@ impl FolioApp {
         if bookmark {
             self.open_bookmark_draft();
         }
+        if export_json {
+            self.export_annotations(false);
+        }
+        if export_markdown {
+            self.export_annotations(true);
+        }
+        if import {
+            self.start_import_annotations();
+        }
         if settings {
             self.set_view(View::Settings);
         }
@@ -850,6 +1028,7 @@ impl FolioApp {
         ui.add_space(6.0);
         ui.separator();
 
+        let mut annotation_action = None;
         match self.sidebar_tab {
             SidebarTab::Contents => {
                 if let Some(pages) = reader.doc.pdf.as_ref().map(|pdf| pdf.page_count) {
@@ -924,6 +1103,9 @@ impl FolioApp {
                             .color(palette.faint),
                     );
                 });
+                if let Some(action) = annotation_actions(ui) {
+                    annotation_action = Some(action);
+                }
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -1010,6 +1192,10 @@ impl FolioApp {
                     .collect();
                 colors.sort();
                 colors.dedup();
+                if let Some(action) = annotation_actions(ui) {
+                    annotation_action = Some(action);
+                }
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .selectable_label(self.highlight_color.is_none(), "All")
@@ -1161,6 +1347,14 @@ impl FolioApp {
                     self.note_target = None;
                     reader.reload_annotations(&self.store);
                 }
+            }
+        }
+
+        if let Some(action) = annotation_action {
+            match action {
+                AnnotationAction::ExportJson => self.export_annotations(false),
+                AnnotationAction::ExportMarkdown => self.export_annotations(true),
+                AnnotationAction::Import => self.start_import_annotations(),
             }
         }
     }
@@ -2180,6 +2374,7 @@ impl FolioApp {
     fn show_dialogs(&mut self, ctx: &egui::Context, palette: Palette) {
         self.search_dialog(ctx, palette);
         self.bookmark_dialog(ctx, palette);
+        self.import_dialog(ctx, palette);
         self.remove_dialog(ctx, palette);
     }
 
@@ -2344,6 +2539,83 @@ impl FolioApp {
         }
     }
 
+    fn import_dialog(&mut self, ctx: &egui::Context, palette: Palette) {
+        let Some(pending) = self.pending_import.take() else {
+            return;
+        };
+        let Some(reader) = &self.reader else {
+            return;
+        };
+        let current_title = reader.doc.title.clone();
+        let source_title = if pending.file.book.title.trim().is_empty() {
+            pending.file_name.clone()
+        } else {
+            pending.file.book.title.trim().to_string()
+        };
+        let source_author = pending.file.book.author.trim().to_string();
+        let mut window_open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Import annotations")
+            .open(&mut window_open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                Frame::new()
+                    .fill(palette.surface)
+                    .corner_radius(16)
+                    .inner_margin(18)
+                    .stroke(Stroke::new(1.0, palette.border)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(
+                    RichText::new("These annotations were exported from another book:")
+                        .size(12.0)
+                        .color(palette.muted),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(source_title)
+                        .size(13.5)
+                        .strong()
+                        .color(palette.text),
+                );
+                if !source_author.is_empty() {
+                    ui.label(RichText::new(source_author).size(11.5).color(palette.muted));
+                }
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(format!("Import them into “{current_title}” anyway?"))
+                        .size(12.5)
+                        .color(palette.text),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Annotations are matched by chapter and position, so they may land in the wrong place.",
+                    )
+                    .size(11.0)
+                    .color(palette.faint),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Import anyway").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            self.apply_import(pending.file);
+        } else if window_open && !cancel {
+            self.pending_import = Some(pending);
+        }
+    }
+
     fn remove_dialog(&mut self, ctx: &egui::Context, palette: Palette) {
         let Some((id, title)) = self.confirm_remove.clone() else {
             return;
@@ -2408,12 +2680,13 @@ impl FolioApp {
         if self.toasts.is_empty() {
             return;
         }
+        let mut dismiss = None;
         egui::Area::new(Id::unique("folio-toasts"))
             .order(Order::Foreground)
             .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-22.0, -22.0))
             .show(ctx, |ui| {
-                for toast in &self.toasts {
-                    Frame::new()
+                for (index, toast) in self.toasts.iter().enumerate() {
+                    let response = Frame::new()
                         .fill(palette.surface)
                         .stroke(Stroke::new(1.0, palette.border))
                         .corner_radius(12)
@@ -2425,12 +2698,29 @@ impl FolioApp {
                             color: palette.shadow,
                         })
                         .show(ui, |ui| {
-                            ui.label(RichText::new(&toast.text).size(12.5));
-                        });
+                            ui.label(RichText::new(&toast.text).size(12.5).color(if toast.error {
+                                palette.accent
+                            } else {
+                                palette.text
+                            }));
+                        })
+                        .response;
+                    if toast.error
+                        && response
+                            .interact(Sense::click())
+                            .on_hover_text("Click to dismiss")
+                            .clicked()
+                    {
+                        dismiss = Some(index);
+                    }
                     ui.add_space(6.0);
                 }
             });
-        self.toasts.retain(|toast| self.time - toast.created < 4.2);
+        if let Some(index) = dismiss {
+            self.toasts.remove(index);
+        }
+        self.toasts
+            .retain(|toast| self.time - toast.created < toast.lifetime());
         if !self.toasts.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
@@ -2850,6 +3140,48 @@ fn day_label(day: &str) -> String {
     NaiveDate::parse_from_str(day, "%Y-%m-%d")
         .map(|date| date.format("%A, %b %-d").to_string())
         .unwrap_or_else(|_| day.to_string())
+}
+
+fn annotation_actions(ui: &mut egui::Ui) -> Option<AnnotationAction> {
+    let mut action = None;
+    ui.horizontal(|ui| {
+        ui.menu_button("Export…", |ui| {
+            if ui.button("JSON…").clicked() {
+                action = Some(AnnotationAction::ExportJson);
+                ui.close();
+            }
+            if ui.button("Markdown…").clicked() {
+                action = Some(AnnotationAction::ExportMarkdown);
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text("Save bookmarks and notes to a file");
+        if ui.button("Import…").clicked() {
+            action = Some(AnnotationAction::Import);
+        }
+    });
+    action
+}
+
+fn annotation_file_stem(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|ch| {
+            if ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '(' | ')' | '.') {
+                ch
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let stem = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stem: String = stem.chars().take(60).collect();
+    if stem.is_empty() {
+        "annotations".to_string()
+    } else {
+        stem
+    }
 }
 
 fn file_name(path: &std::path::Path) -> String {

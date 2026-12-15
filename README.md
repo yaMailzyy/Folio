@@ -41,6 +41,9 @@ you highlighted, and gives you a quiet library to browse when you are done.
   note. Base colors are always available, custom colors can be entered as RGB
   or HEX, and a separate persisted history (20 by default, adjustable 5–100)
   keeps recent colors. Highlights can be filtered by color.
+- **Annotations export/import** — save bookmarks and highlights to a JSON file
+  and merge them back into the same book later. JSON keeps notes, colours and
+  positions; Markdown produces a readable copy for sharing.
 - **Search** — in-book full-text search (`Ctrl/⌘ + F`) that jumps to results.
 - **History** — reading sessions grouped by book and page ranges.
 - **Statistics** — total reading time, books opened, daily activity and more.
@@ -123,6 +126,7 @@ src/
 ├── main.rs        eframe entry point
 ├── app.rs         application shell: views, dialogs, import, navigation
 ├── reader.rs      reader: paged/scroll layout, selection, highlights, search
+├── annotations.rs JSON/Markdown annotation export and import
 ├── model.rs       shared document model (chapters → blocks → styled runs)
 ├── theme.rs       color palettes, presets, egui style application
 ├── fonts.rs       system and custom font discovery, validation and families
@@ -171,7 +175,7 @@ registering its extension in `doc::load` and `import`.
 
 - [x] PDF page rendering
 - [x] Custom user fonts
-- [ ] Export/import of annotations
+- [x] Export/import of annotations
 - [ ] Full-text indexing across the library
 
 ## License

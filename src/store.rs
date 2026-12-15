@@ -387,6 +387,26 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Insert a bookmark with its original timestamp. Used by the annotation
+    /// importer, which keeps the metadata from the exported file.
+    pub fn insert_bookmark(&self, book_id: i64, bookmark: &Bookmark) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO bookmarks (book_id, chapter, block, offset, page, label, note, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                book_id,
+                bookmark.chapter as i64,
+                bookmark.block as i64,
+                bookmark.offset as i64,
+                bookmark.page,
+                bookmark.label,
+                bookmark.note,
+                bookmark.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn list_bookmarks(&self, book_id: i64) -> Result<Vec<Bookmark>> {
         let mut statement = self.conn.prepare(
             "SELECT id, chapter, block, offset, page, label, note, created_at
@@ -436,6 +456,27 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+
+    /// Insert a highlight with its original note and timestamp. Used by the
+    /// annotation importer.
+    pub fn insert_highlight(&self, book_id: i64, highlight: &Highlight) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO highlights (book_id, chapter, block, start, end, text, note, color, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                book_id,
+                highlight.chapter as i64,
+                highlight.block as i64,
+                highlight.start as i64,
+                highlight.end as i64,
+                highlight.text,
+                highlight.note,
+                highlight.color,
+                highlight.created_at,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
     }
 
     pub fn list_highlights(&self, book_id: i64) -> Result<Vec<Highlight>> {
