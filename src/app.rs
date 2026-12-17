@@ -21,9 +21,7 @@ use crate::store::{BookRecord, HistoryEntry, Stats, Store};
 use crate::theme::{
     self, Columns, FontChoice, Palette, ReadingMode, Settings, SortMode, ThemePreset,
 };
-use crate::util::{
-    format_bytes, format_duration, format_duration_long, hex_to_color, initials, mix, truncate,
-};
+use crate::util::{format_bytes, format_duration, hex_to_color, initials, mix, truncate};
 
 /// Longest edge used when decoding a cover into a GPU texture. The database
 /// keeps a 640x960 normalized cover, but the library only ever displays small
@@ -473,6 +471,9 @@ impl FolioApp {
             .unwrap_or_default();
         let total_seconds = self.store.total_read_seconds(book_id).unwrap_or(0);
         let _ = self.store.mark_opened(book_id);
+        // Refresh metadata (page estimate, character count) for books imported
+        // before the page model changed. Progress is preserved by the upsert.
+        let _ = self.store.upsert_book(&document);
 
         self.settings.last_book = Some(path);
         self.applied = self.settings.clone();
@@ -1372,6 +1373,7 @@ impl FolioApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let mut continue_open = None;
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.label(
@@ -1401,6 +1403,12 @@ impl FolioApp {
                                     .color(palette.muted),
                                 );
                             });
+                            ui.add_space(18.0);
+                            if !self.books.is_empty()
+                                && let Some(index) = self.continue_reading()
+                            {
+                                continue_open = self.continue_card(ui, &self.books[index], palette);
+                            }
                             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                                 egui::ComboBox::from_id_salt("library-sort")
                                     .selected_text(
@@ -1419,18 +1427,14 @@ impl FolioApp {
                                 ui.label(RichText::new("Sort").size(11.5).color(palette.faint));
                             });
                         });
+                        if let Some(id) = continue_open {
+                            self.open_book(id);
+                        }
                         ui.add_space(14.0);
 
                         if self.books.is_empty() {
                             self.library_empty_state(ui, palette);
                         } else {
-                            if let Some(index) = self.continue_reading() {
-                                let open = self.continue_card(ui, &self.books[index], palette);
-                                ui.add_space(18.0);
-                                if let Some(id) = open {
-                                    self.open_book(id);
-                                }
-                            }
                             let filter = self.library_search.to_lowercase();
                             let card_width = 178.0;
                             let books: Vec<usize> = self
@@ -1506,44 +1510,34 @@ impl FolioApp {
             })
     }
 
+    /// Compact "Continue reading" chip shown next to the library heading. Only
+    /// the button carries a surface so the chip reads as a light inline action.
     fn continue_card(&self, ui: &mut egui::Ui, book: &BookRecord, palette: Palette) -> Option<i64> {
         let mut open = None;
-        Frame::new()
-            .fill(mix(palette.surface, palette.accent, 0.08))
-            .stroke(Stroke::new(1.0, palette.border))
-            .corner_radius(16)
-            .inner_margin(18)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("CONTINUE READING")
-                                .size(10.5)
-                                .strong()
-                                .color(palette.accent),
-                        );
-                        ui.label(RichText::new(&book.title).size(18.0).strong());
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · page {} of {}",
-                                truncate(&book.author, 36),
-                                book.page(),
-                                book.page_estimate.max(book.page())
-                            ))
-                            .size(12.0)
-                            .color(palette.muted),
-                        );
-                        let percent = book.percent();
-                        ui.add_space(6.0);
-                        progress_bar(ui, percent, palette, 360.0);
-                    });
-                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Continue").clicked() {
-                            open = Some(book.id);
-                        }
-                    });
-                });
+        ui.horizontal(|ui| {
+            if ui.small_button("Continue").clicked() {
+                open = Some(book.id);
+            }
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(
+                    RichText::new(truncate(&book.title, 34))
+                        .size(12.0)
+                        .strong()
+                        .color(palette.text),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "page {} of {}",
+                        book.page(),
+                        book.page_estimate.max(book.page())
+                    ))
+                    .size(10.5)
+                    .color(palette.muted),
+                );
             });
+        });
         open
     }
 
@@ -1600,7 +1594,7 @@ impl FolioApp {
                                 .color(palette.text),
                         );
                         ui.label(
-                            RichText::new("Sessions grouped by book and the pages you covered")
+                            RichText::new("Sessions grouped by day and the pages you covered")
                                 .size(12.5)
                                 .color(palette.muted),
                         );
@@ -1635,82 +1629,53 @@ impl FolioApp {
                                 );
                             });
                         }
-                        let mut current_day = String::new();
-                        for entry in &entries {
-                            if !filter.is_empty()
-                                && !entry.title.to_lowercase().contains(&filter)
-                                && !entry.author.to_lowercase().contains(&filter)
-                            {
-                                continue;
+                        let visible: Vec<&HistoryEntry> = entries
+                            .iter()
+                            .filter(|entry| {
+                                filter.is_empty()
+                                    || entry.title.to_lowercase().contains(&filter)
+                                    || entry.author.to_lowercase().contains(&filter)
+                            })
+                            .collect();
+                        // Wrap cards manually into top-aligned rows. Wrapped
+                        // layouts centre items vertically, which made cards of
+                        // slightly different heights look like a staircase.
+                        let gap = 10.0;
+                        let columns = (((ui.available_width() + gap) / (288.0 + gap)).floor()
+                            as usize)
+                            .max(1);
+                        let mut index = 0;
+                        while index < visible.len() {
+                            let day = visible[index].day.clone();
+                            let mut end = index;
+                            while end < visible.len() && visible[end].day == day {
+                                end += 1;
                             }
-                            let estimated_row = Rect::from_min_size(
-                                ui.cursor().min,
-                                Vec2::new(ui.available_width(), 84.0),
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(day_label(&day))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(palette.muted),
                             );
-                            if ui.is_rect_visible(estimated_row) {
-                                self.ensure_thumb(ui.ctx(), entry.book_id);
-                            }
-                            let thumb = self
-                                .thumbs
-                                .get(&entry.book_id)
-                                .and_then(|thumb| thumb.as_ref());
-                            if entry.day != current_day {
-                                current_day = entry.day.clone();
-                                ui.add_space(10.0);
-                                ui.label(
-                                    RichText::new(day_label(&entry.day))
-                                        .size(12.0)
-                                        .strong()
-                                        .color(palette.muted),
-                                );
-                                ui.add_space(4.0);
-                            }
-                            Frame::new()
-                                .fill(palette.surface)
-                                .corner_radius(12)
-                                .inner_margin(12)
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        cover_thumb(ui, thumb, &entry.title, palette);
-                                        ui.add_space(6.0);
-                                        ui.vertical(|ui| {
-                                            if ui
-                                                .selectable_label(
-                                                    false,
-                                                    RichText::new(truncate(&entry.title, 52))
-                                                        .size(14.0)
-                                                        .strong(),
-                                                )
-                                                .clicked()
-                                            {
-                                                open = Some(entry.book_id);
-                                            }
-                                            ui.label(
-                                                RichText::new(truncate(&entry.author, 40))
-                                                    .size(11.5)
-                                                    .color(palette.muted),
-                                            );
-                                            let pages = if entry.start_page == entry.end_page {
-                                                format!("Page {}", entry.start_page)
-                                            } else {
-                                                format!(
-                                                    "Pages {}–{}",
-                                                    entry.start_page, entry.end_page
-                                                )
-                                            };
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} · {}",
-                                                    pages,
-                                                    format_duration(entry.seconds)
-                                                ))
-                                                .size(11.5)
-                                                .color(palette.accent),
-                                            );
-                                        });
-                                    });
+                            ui.add_space(2.0);
+                            for row in visible[index..end].chunks(columns) {
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for entry in row {
+                                        self.ensure_thumb(ui.ctx(), entry.book_id);
+                                        let thumb = self
+                                            .thumbs
+                                            .get(&entry.book_id)
+                                            .and_then(|thumb| thumb.as_ref());
+                                        if history_card(ui, entry, thumb, palette) {
+                                            open = Some(entry.book_id);
+                                        }
+                                    }
                                 });
-                            ui.add_space(6.0);
+                                ui.add_space(8.0);
+                            }
+                            index = end;
                         }
                     });
             });
@@ -1751,7 +1716,7 @@ impl FolioApp {
                             metric_card(
                                 ui,
                                 "Total reading time",
-                                &format_duration_long(stats.total_seconds),
+                                &format_duration(stats.total_seconds),
                                 &format!("{} sessions", stats.session_count),
                                 palette,
                             );
@@ -2879,15 +2844,26 @@ fn metric_card(ui: &mut egui::Ui, label: &str, value: &str, detail: &str, palett
         .corner_radius(16)
         .inner_margin(16)
         .show(ui, |ui| {
-            ui.set_width(170.0);
-            ui.label(
-                RichText::new(label.to_uppercase())
-                    .size(9.5)
-                    .strong()
-                    .color(palette.faint),
-            );
-            ui.label(RichText::new(value).size(22.0).strong().color(palette.text));
-            ui.label(RichText::new(detail).size(10.5).color(palette.muted));
+            // `show` inherits the parent's horizontal layout; force a column so
+            // the label, value and note stack instead of sitting side by side.
+            ui.vertical(|ui| {
+                ui.set_width(190.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(
+                    RichText::new(label.to_uppercase())
+                        .size(9.5)
+                        .strong()
+                        .color(palette.faint),
+                );
+                ui.add_space(2.0);
+                // Values such as "12h 05m" must stay on a single line.
+                ui.add(
+                    egui::Label::new(RichText::new(value).size(21.0).strong().color(palette.text))
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
+                ui.add_space(3.0);
+                ui.label(RichText::new(detail).size(10.5).color(palette.muted));
+            });
         });
 }
 
@@ -2918,6 +2894,9 @@ fn book_card(
         // height follows from single-line, ellipsized text.
         ui.vertical(|ui| {
             ui.set_width(width);
+            // Keep the captions compact: the default row spacing inside a
+            // wrapping layout is tuned for the grid, not for a card.
+            ui.spacing_mut().item_spacing.y = 2.0;
             let cover_height = width * 1.35;
             let (rect, _) = ui.allocate_exact_size(Vec2::new(width, cover_height), Sense::hover());
             paint_cover(ui, rect, book, cover, palette);
@@ -2937,9 +2916,9 @@ fn book_card(
                     .truncate(),
             );
             author.on_hover_text(&book.author);
-            ui.add_space(6.0);
+            ui.add_space(3.0);
             progress_bar(ui, book.percent(), *palette, width);
-            ui.add_space(2.0);
+            ui.add_space(1.0);
             let total_pages = book.page_estimate.max(book.page());
             let caption = if book.percent() > 0.0 {
                 format!(
@@ -3038,6 +3017,68 @@ fn paint_cover(
     }
 }
 
+fn history_card(
+    ui: &mut egui::Ui,
+    entry: &HistoryEntry,
+    thumb: Option<&TextureHandle>,
+    palette: Palette,
+) -> bool {
+    let mut open = false;
+    // A fixed cell keeps every card in a wrapped row the same height, so the
+    // centred row alignment cannot make them look like a staircase.
+    ui.allocate_ui_with_layout(
+        Vec2::new(288.0, 72.0),
+        Layout::top_down(egui::Align::Min),
+        |ui| {
+            Frame::new()
+                .fill(palette.surface)
+                .corner_radius(12)
+                .inner_margin(10)
+                .show(ui, |ui| {
+                    ui.set_width(268.0);
+                    ui.horizontal(|ui| {
+                        cover_thumb(ui, thumb, &entry.title, palette);
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    RichText::new(truncate(&entry.title, 30))
+                                        .size(12.5)
+                                        .strong(),
+                                )
+                                .clicked()
+                            {
+                                open = true;
+                            }
+                            ui.label(
+                                RichText::new(truncate(&entry.author, 28))
+                                    .size(10.5)
+                                    .color(palette.muted),
+                            );
+                            let pages = if entry.start_page == entry.end_page {
+                                format!("Page {}", entry.start_page)
+                            } else {
+                                format!("Pages {}–{}", entry.start_page, entry.end_page)
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {}",
+                                    pages,
+                                    format_duration(entry.seconds)
+                                ))
+                                .size(10.5)
+                                .color(palette.accent),
+                            );
+                        });
+                    });
+                });
+        },
+    );
+    open
+}
+
 fn cover_thumb(ui: &mut egui::Ui, cover: Option<&TextureHandle>, title: &str, palette: Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(38.0, 52.0), Sense::hover());
     let painter = ui.painter();
@@ -3079,7 +3120,7 @@ fn progress_bar(ui: &mut egui::Ui, percent: f32, palette: Palette, width: f32) {
 }
 
 fn daily_chart(ui: &mut egui::Ui, daily: &[(String, i64)], palette: Palette) {
-    let desired = Vec2::new(ui.available_width().min(900.0), 170.0);
+    let desired = Vec2::new(ui.available_width().min(960.0), 190.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter();
     if daily.is_empty() {
@@ -3098,22 +3139,27 @@ fn daily_chart(ui: &mut egui::Ui, daily: &[(String, i64)], palette: Palette) {
         .max()
         .unwrap_or(1)
         .max(1) as f32;
+    // Room for value labels above the bars and dates below the baseline.
     let label_height = 20.0;
+    let value_pad = 20.0;
     let chart = Rect::from_min_max(
-        rect.min + Vec2::new(0.0, 8.0),
+        rect.min + Vec2::new(0.0, value_pad),
         Pos2::new(rect.right(), rect.bottom() - label_height),
     );
     let count = daily.len().max(1) as f32;
-    let gap = 4.0;
+    let gap = 3.0;
     let bar_width = ((chart.width() - gap * (count - 1.0)) / count).max(2.0);
+    let dates = bar_width >= 22.0;
     for (index, (day, seconds)) in daily.iter().enumerate() {
+        let active = *seconds > 0;
         let height = (chart.height() * (*seconds as f32 / max)).max(2.0);
+        // Short sessions still get a visible bar.
+        let drawn_height = if active { height.max(16.0) } else { height };
         let x = chart.left() + index as f32 * (bar_width + gap);
         let bar = Rect::from_min_max(
-            Pos2::new(x, chart.bottom() - height),
+            Pos2::new(x, chart.bottom() - drawn_height),
             Pos2::new(x + bar_width, chart.bottom()),
         );
-        let active = *seconds > 0;
         painter.rect_filled(
             bar,
             3.0,
@@ -3123,14 +3169,31 @@ fn daily_chart(ui: &mut egui::Ui, daily: &[(String, i64)], palette: Palette) {
                 mix(palette.surface, palette.text, 0.08)
             },
         );
-        if index % 5 == 0 || index + 1 == daily.len() {
-            let label = day.get(5..).unwrap_or(day);
+        if active {
+            let minutes = ((*seconds + 59) / 60).max(1);
+            // Placing the value above the bar keeps it readable on every
+            // palette; the theme's text colour wins over any bar fill.
             painter.text(
-                Pos2::new(bar.center().x, chart.bottom() + 4.0),
+                Pos2::new(bar.center().x, bar.top() - 2.0),
+                Align2::CENTER_BOTTOM,
+                format!("{minutes}m"),
+                FontId::new(10.5, egui::FontFamily::Proportional),
+                palette.text,
+            );
+        }
+        if dates || index % 2 == 0 {
+            // Show "day.month" when there is room, otherwise just the day.
+            let label = if dates && day.len() >= 10 {
+                format!("{}.{}", &day[8..10], &day[5..7])
+            } else {
+                day.get(8..).unwrap_or(day).to_string()
+            };
+            painter.text(
+                Pos2::new(bar.center().x, chart.bottom() + 3.0),
                 Align2::CENTER_TOP,
                 label,
-                FontId::new(9.0, egui::FontFamily::Proportional),
-                palette.faint,
+                FontId::new(9.5, egui::FontFamily::Proportional),
+                palette.muted,
             );
         }
     }

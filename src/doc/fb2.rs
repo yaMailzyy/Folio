@@ -56,6 +56,13 @@ impl AuthorBuffer {
 }
 
 pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
+    let original_len = bytes.len();
+    // FB2 files are XML and may declare a legacy single-byte encoding such as
+    // windows-1251. quick-xml works on bytes and rejects non-UTF-8 text, so
+    // transcode the document first when its declaration asks for it.
+    let decoded = decode_xml(bytes);
+    let bytes: &[u8] = decoded.as_deref().unwrap_or(bytes);
+
     let mut reader = Reader::from_reader(bytes);
     reader.config_mut().trim_text(false);
     reader.config_mut().allow_dangling_amp = true;
@@ -72,7 +79,7 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<Document> {
         images: HashMap::new(),
         notes: HashMap::new(),
         source_path: path.to_path_buf(),
-        source_size: bytes.len() as u64,
+        source_size: original_len as u64,
         source_mtime: 0,
         cache_key: String::new(),
         char_count_cache: Default::default(),
@@ -717,8 +724,90 @@ fn resolve_reference(name: &str) -> String {
         "quot" => "\"".to_string(),
         "apos" => "'".to_string(),
         "nbsp" => " ".to_string(),
+        "mdash" => "—".to_string(),
+        "ndash" => "–".to_string(),
+        "hellip" => "…".to_string(),
+        "laquo" => "«".to_string(),
+        "raquo" => "»".to_string(),
+        "ldquo" => "“".to_string(),
+        "rdquo" => "”".to_string(),
+        "lsquo" => "‘".to_string(),
+        "rsquo" => "’".to_string(),
+        "bull" => "•".to_string(),
+        "middot" => "·".to_string(),
+        "copy" => "©".to_string(),
+        "reg" => "®".to_string(),
+        "trade" => "™".to_string(),
+        "deg" => "°".to_string(),
+        "plusmn" => "±".to_string(),
+        "times" => "×".to_string(),
+        "divide" => "÷".to_string(),
+        "euro" => "€".to_string(),
+        "sect" => "§".to_string(),
+        "para" => "¶".to_string(),
+        "dagger" => "†".to_string(),
+        "frac12" => "½".to_string(),
+        "frac14" => "¼".to_string(),
+        "frac34" => "¾".to_string(),
+        "sup2" => "²".to_string(),
+        "sup3" => "³".to_string(),
+        "micro" => "µ".to_string(),
+        // Soft hyphen and zero-width characters are invisible by design.
+        "shy" | "zwj" | "zwnj" | "ensp" | "emsp" | "thinsp" => String::new(),
         _ => String::new(),
     }
+}
+
+/// Convert a legacy-encoded FB2 document to UTF-8. Returns `None` when the
+/// bytes are already usable, so the common UTF-8 path stays allocation-free.
+fn decode_xml(bytes: &[u8]) -> Option<Vec<u8>> {
+    if let Some(bom_stripped) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return Some(bom_stripped.to_vec());
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        let encoding = if bytes[0] == 0xFF {
+            encoding_rs::UTF_16LE
+        } else {
+            encoding_rs::UTF_16BE
+        };
+        let (text, _, _) = encoding.decode(bytes);
+        return Some(text.into_owned().into_bytes());
+    }
+    if let Some(label) = xml_encoding_declaration(bytes) {
+        let label = label.trim();
+        if label.eq_ignore_ascii_case("utf-8") || label.eq_ignore_ascii_case("utf8") {
+            return std::str::from_utf8(bytes)
+                .is_err()
+                .then(|| crate::doc::decode_text(bytes).into_bytes());
+        }
+        if let Some(encoding) = encoding_rs::Encoding::for_label(label.as_bytes())
+            && encoding != encoding_rs::UTF_8
+        {
+            let (text, _, _) = encoding.decode(bytes);
+            return Some(text.into_owned().into_bytes());
+        }
+    }
+    std::str::from_utf8(bytes)
+        .is_err()
+        .then(|| crate::doc::decode_text(bytes).into_bytes())
+}
+
+/// Read `encoding="..."` from the XML declaration without decoding the whole
+/// file. The declaration is ASCII, so a lossy conversion is safe here.
+fn xml_encoding_declaration(bytes: &[u8]) -> Option<String> {
+    let head = &bytes[..bytes.len().min(1024)];
+    let head = String::from_utf8_lossy(head);
+    let lower = head.to_ascii_lowercase();
+    let index = lower.find("encoding")?;
+    let rest = head.get(index + "encoding".len()..)?.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let rest = &rest[quote.len_utf8()..];
+    let end = rest.find(quote)?;
+    Some(rest[..end].to_string())
 }
 
 fn collapse(text: &str) -> String {
@@ -747,6 +836,25 @@ mod tests {
                 .inlines
                 .iter()
                 .any(|i| i.style.italic)
+        );
+    }
+
+    #[test]
+    fn decodes_windows_1251_and_legacy_entities() {
+        let xml = "<?xml version=\"1.0\" encoding=\"windows-1251\"?>\
+<FictionBook xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\">\
+<description><title-info><book-title>Бойцовский клуб</book-title>\
+<author><first-name>Чак</first-name><last-name>Паланик</last-name></author>\
+</title-info></description>\
+<body><section><title><p>Глава</p></title>\
+<p>Текст &mdash; с тире &laquo;и кавычками&raquo;.</p></section></body></FictionBook>";
+        let (encoded, _, _) = encoding_rs::WINDOWS_1251.encode(xml);
+        let doc = parse(&encoded, Path::new("cp1251.fb2")).unwrap();
+        assert_eq!(doc.title, "Бойцовский клуб");
+        assert_eq!(doc.author, "Чак Паланик");
+        assert_eq!(
+            doc.chapters[0].blocks[0].text(),
+            "Текст — с тире «и кавычками»."
         );
     }
 

@@ -39,17 +39,6 @@ pub fn format_duration(seconds: i64) -> String {
     }
 }
 
-pub fn format_duration_long(seconds: i64) -> String {
-    let seconds = seconds.max(0);
-    let hours = seconds / 3600;
-    let minutes = (seconds % 3600) / 60;
-    if hours > 0 {
-        format!("{hours} hr {minutes} min")
-    } else {
-        format!("{minutes} min")
-    }
-}
-
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut value = bytes as f64;

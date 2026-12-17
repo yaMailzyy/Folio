@@ -309,24 +309,51 @@ impl Document {
         (self.locator_char_offset(locator) as f64 / total).clamp(0.0, 1.0) as f32
     }
 
-    /// Convert a locator into a whole-book page estimate (1-based).
+    /// Convert a locator into a whole-book page estimate (1-based). Text books
+    /// break pages at chapter boundaries, so every chapter contributes at least
+    /// one page; this matches how the paged reader lays chapters out.
     pub fn estimated_page(&self, locator: Locator) -> i64 {
         if let Some(pdf) = &self.pdf {
             let pages = pdf.page_count.max(1);
             return locator.chapter.min(pages - 1) as i64 + 1;
         }
-        let chars = self.locator_char_offset(locator) as f64;
-        let page = chars / CHARS_PER_PAGE_ESTIMATE;
-        page.floor() as i64 + 1
+        if self.chapters.is_empty() {
+            return 1;
+        }
+        let index = self.char_index();
+        let chapter = locator.chapter.min(self.chapters.len() - 1);
+        let pages_before: i64 = index
+            .chapter_counts
+            .iter()
+            .take(chapter)
+            .map(|&chars| Self::chapter_pages(chars))
+            .sum();
+        let chapter_start: usize = index.chapter_counts.iter().take(chapter).sum();
+        let within = self
+            .locator_char_offset(locator)
+            .saturating_sub(chapter_start) as f64;
+        let offset = (within / CHARS_PER_PAGE_ESTIMATE).floor() as i64;
+        let last_offset = Self::chapter_pages(index.chapter_counts[chapter]) - 1;
+        pages_before + offset.min(last_offset) + 1
     }
 
     pub fn estimated_pages(&self) -> i64 {
         if let Some(pdf) = &self.pdf {
             return pdf.page_count.max(1) as i64;
         }
-        (self.total_chars() as f64 / CHARS_PER_PAGE_ESTIMATE)
-            .ceil()
-            .max(1.0) as i64
+        let index = self.char_index();
+        let pages: i64 = index
+            .chapter_counts
+            .iter()
+            .map(|&chars| Self::chapter_pages(chars))
+            .sum();
+        pages.max(1)
+    }
+
+    /// Pages a chapter occupies in the estimate. A short chapter still starts
+    /// its own page in the paged reader, so it never counts as zero.
+    fn chapter_pages(chars: usize) -> i64 {
+        ((chars as f64 / CHARS_PER_PAGE_ESTIMATE).ceil() as i64).max(1)
     }
 
     pub fn find_chapter_by_offset(&self, chars: usize) -> Locator {
@@ -539,7 +566,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        // First chapter has 4 * 1000 + 3 separators = 4003 chars.
+        // First chapter has 4 * 1000 + 3 separators = 4003 chars -> 3 pages.
         assert_eq!(doc.chapter_char_count(0), 4_003);
         assert_eq!(doc.estimated_page(Locator::new(0, 0, 0)), 1);
         assert_eq!(doc.estimated_page(Locator::new(0, 0, 1_000)), 1);
@@ -547,10 +574,28 @@ mod tests {
         assert_eq!(doc.estimated_page(Locator::new(0, 1, 699)), 2);
         // Third block starts at 2002 chars -> page 2.
         assert_eq!(doc.estimated_page(Locator::new(0, 2, 0)), 2);
-        // Second chapter starts at 4003 chars -> page 3.
-        assert_eq!(doc.estimated_page(Locator::new(1, 0, 0)), 3);
-        assert_eq!(doc.estimated_page(Locator::new(1, 1, 699)), 4);
+        // The second chapter begins on its own page, after the first three.
+        assert_eq!(doc.estimated_page(Locator::new(1, 0, 0)), 4);
+        assert_eq!(doc.estimated_page(Locator::new(1, 1, 699)), 5);
         assert_eq!(doc.estimated_page(Locator::new(1, 3, 0)), 5);
+        assert_eq!(doc.estimated_pages(), 6);
+    }
+
+    #[test]
+    fn short_chapters_still_get_their_own_page() {
+        let doc = Document {
+            chapters: (0..3)
+                .map(|index| Chapter {
+                    title: format!("Chapter {index}"),
+                    blocks: vec![Block::paragraph("short text")],
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(doc.estimated_pages(), 3);
+        assert_eq!(doc.estimated_page(Locator::new(0, 0, 0)), 1);
+        assert_eq!(doc.estimated_page(Locator::new(1, 0, 0)), 2);
+        assert_eq!(doc.estimated_page(Locator::new(2, 0, 5)), 3);
     }
 
     #[test]
