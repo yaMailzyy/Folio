@@ -51,7 +51,8 @@ you highlighted, and gives you a quiet library to browse when you are done.
   choices: Paper, Daylight, Sepia, Mist, Sand, Graphite, Slate, Midnight,
   Solarized, Forest, Cocoa, AMOLED and Custom. Any of them can be replaced by
   arbitrary colors, and typography stays adjustable: font family, size and line
-  spacing.
+  spacing. **Literata** is bundled with the app, so it is available on every
+  machine without installing anything.
 - **Custom fonts** — pick any `.ttf`, `.otf` or `.ttc` file in
   **Settings → Reading → Typeface**. Bold and italic files with the same family
   name in the same folder are detected automatically; if they are missing, that
@@ -181,3 +182,6 @@ registering its extension in `doc::load` and `import`.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+The bundled Literata typeface is licensed under the SIL Open Font License 1.1;
+see [assets/fonts/OFL.txt](assets/fonts/OFL.txt).

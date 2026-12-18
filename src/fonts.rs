@@ -54,9 +54,50 @@ impl Families {
 }
 
 #[derive(Clone)]
+enum FaceSource {
+    /// A font bundled into the executable instead of read from disk.
+    Builtin(&'static [u8]),
+    File(PathBuf),
+}
+
+#[derive(Clone)]
 struct FontFace {
-    path: PathBuf,
+    source: FaceSource,
     index: u32,
+}
+
+impl FontFace {
+    fn file(path: PathBuf) -> Self {
+        Self {
+            source: FaceSource::File(path),
+            index: 0,
+        }
+    }
+
+    fn builtin(bytes: &'static [u8]) -> Self {
+        Self {
+            source: FaceSource::Builtin(bytes),
+            index: 0,
+        }
+    }
+}
+
+/// The bundled Literata family, licensed under the SIL Open Font License 1.1.
+/// The faces are static instances (weights 400 and 700, optical size 12) cut
+/// from the official variable fonts so every style works with egui.
+fn builtin_literata() -> FaceSet {
+    FaceSet {
+        regular: FontFace::builtin(include_bytes!("../assets/fonts/Literata-Regular.ttf")),
+        bold: Some(FontFace::builtin(include_bytes!(
+            "../assets/fonts/Literata-Bold.ttf"
+        ))),
+        italic: Some(FontFace::builtin(include_bytes!(
+            "../assets/fonts/Literata-Italic.ttf"
+        ))),
+        bold_italic: Some(FontFace::builtin(include_bytes!(
+            "../assets/fonts/Literata-BoldItalic.ttf"
+        ))),
+    }
 }
 
 pub fn install(ctx: &egui::Context, choice: FontChoice, custom: Option<&Path>) -> Families {
@@ -98,13 +139,16 @@ pub fn install(ctx: &egui::Context, choice: FontChoice, custom: Option<&Path>) -
         .collect();
 
     let add = |key: &str, face: &FontFace, fonts: &mut FontDefinitions| -> bool {
-        let Ok(bytes) = std::fs::read(&face.path) else {
-            return false;
+        let data = match &face.source {
+            FaceSource::Builtin(bytes) => FontData::from_static(bytes),
+            FaceSource::File(path) => {
+                let Ok(bytes) = std::fs::read(path) else {
+                    return false;
+                };
+                FontData::from_blob(Arc::new(bytes), face.index)
+            }
         };
-        fonts.font_data.insert(
-            key.to_string(),
-            Arc::new(FontData::from_blob(Arc::new(bytes), face.index)),
-        );
+        fonts.font_data.insert(key.to_string(), Arc::new(data));
         true
     };
 
@@ -182,6 +226,9 @@ struct FaceSet {
 }
 
 fn resolve(choice: FontChoice) -> Option<FaceSet> {
+    if choice == FontChoice::Literata {
+        return Some(builtin_literata());
+    }
     let families = candidate_files(choice);
     for family in families {
         if let Some(set) = try_family(family) {
@@ -273,10 +320,7 @@ fn custom_faces(path: &Path) -> Option<(FaceSet, String)> {
             if !is_font_file(&candidate) || family_key(&candidate) != key {
                 continue;
             }
-            let face = FontFace {
-                path: candidate.clone(),
-                index: 0,
-            };
+            let face = FontFace::file(candidate.clone());
             match style_of(&candidate) {
                 Style::Regular if regular.is_none() => regular = Some(face),
                 Style::Bold if bold.is_none() => bold = Some(face),
@@ -289,10 +333,7 @@ fn custom_faces(path: &Path) -> Option<(FaceSet, String)> {
 
     // If the picked file is itself a bold or italic face, it still becomes the
     // regular family so the text keeps the chosen look.
-    let regular = regular.unwrap_or(FontFace {
-        path: path.to_path_buf(),
-        index: 0,
-    });
+    let regular = regular.unwrap_or(FontFace::file(path.to_path_buf()));
     Some((
         FaceSet {
             regular,
@@ -372,6 +413,7 @@ fn is_font_file(path: &Path) -> bool {
 fn candidate_files(choice: FontChoice) -> [[&'static str; 4]; 3] {
     match choice {
         FontChoice::Custom => candidate_files(FontChoice::Georgia),
+        FontChoice::Literata => candidate_files(FontChoice::Georgia),
         FontChoice::Georgia => [
             [
                 "georgia.ttf",
@@ -505,7 +547,7 @@ fn find_font(file_name: &str) -> Option<FontFace> {
         let path = dir.join(file_name);
         if path.is_file() {
             // `.ttc` collections are supported by selecting the first face.
-            return Some(FontFace { path, index: 0 });
+            return Some(FontFace::file(path));
         }
     }
     None
@@ -630,16 +672,32 @@ mod tests {
             "Demo-BoldItalic.ttf",
         ];
         for (face, name) in faces.iter().zip(names) {
-            std::fs::copy(&face.path, dir.join(name)).unwrap();
+            let FaceSource::File(path) = &face.source else {
+                continue;
+            };
+            std::fs::copy(path, dir.join(name)).unwrap();
         }
         let picked = dir.join("Demo-Regular.ttf");
         let (loaded, family) = custom_faces(&picked).expect("the copied font should load");
         assert!(!family.is_empty());
-        assert_eq!(loaded.regular.path, picked);
+        assert!(matches!(&loaded.regular.source, FaceSource::File(path) if path == &picked));
         assert!(loaded.bold.is_some());
         assert!(loaded.italic.is_some());
         assert!(loaded.bold_italic.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_literata_loads_all_four_faces() {
+        let ctx = egui::Context::default();
+        let families = install(&ctx, FontChoice::Literata, None);
+        assert!(families.error.is_none());
+        assert!(families.serif);
+        assert_eq!(families.display_name, "Literata");
+        assert_ne!(families.regular, families.bold);
+        assert_ne!(families.regular, families.italic);
+        assert_ne!(families.regular, families.bold_italic);
+        assert!(families.note.is_none());
     }
 
     #[test]
@@ -650,8 +708,11 @@ mod tests {
         else {
             return;
         };
+        let FaceSource::File(path) = &face.source else {
+            return;
+        };
         let ctx = egui::Context::default();
-        let families = install(&ctx, FontChoice::Custom, Some(&face.path));
+        let families = install(&ctx, FontChoice::Custom, Some(path));
         assert!(families.error.is_none());
         assert!(families.serif);
         assert!(!families.display_name.is_empty());

@@ -2155,7 +2155,7 @@ impl FolioApp {
                         section(ui, "About", palette, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("Folio 0.1.0")
+                                    RichText::new(format!("Folio {}", env!("CARGO_PKG_VERSION")))
                                         .size(13.0)
                                         .strong()
                                         .color(palette.text),
@@ -2171,6 +2171,13 @@ impl FolioApp {
                                     "Built with Rust, egui and wgpu. Your reading data is stored locally.",
                                 )
                                 .size(11.5)
+                                .color(palette.faint),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Bundled Literata typeface © The Literata Project Authors, SIL OFL 1.1.",
+                                )
+                                .size(11.0)
                                 .color(palette.faint),
                             );
                         });

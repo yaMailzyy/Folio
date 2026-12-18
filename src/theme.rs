@@ -222,6 +222,8 @@ impl Default for CustomPalette {
 pub enum FontChoice {
     #[default]
     Georgia,
+    /// Bundled with the app so it is available on every machine.
+    Literata,
     Times,
     Cambria,
     Constantia,
@@ -233,8 +235,9 @@ pub enum FontChoice {
 }
 
 impl FontChoice {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Georgia,
+        Self::Literata,
         Self::Times,
         Self::Cambria,
         Self::Constantia,
@@ -247,6 +250,7 @@ impl FontChoice {
     pub fn label(self) -> &'static str {
         match self {
             Self::Georgia => "Georgia",
+            Self::Literata => "Literata",
             Self::Times => "Times New Roman",
             Self::Cambria => "Cambria",
             Self::Constantia => "Constantia",
@@ -260,6 +264,7 @@ impl FontChoice {
     pub fn key(self) -> &'static str {
         match self {
             Self::Georgia => "georgia",
+            Self::Literata => "literata",
             Self::Times => "times",
             Self::Cambria => "cambria",
             Self::Constantia => "constantia",
@@ -272,6 +277,7 @@ impl FontChoice {
 
     pub fn from_key(key: &str) -> Self {
         match key {
+            "literata" => Self::Literata,
             "times" => Self::Times,
             "cambria" => Self::Cambria,
             "constantia" => Self::Constantia,
